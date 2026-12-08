@@ -7,7 +7,7 @@ This is a standalone script that runs on each node to perform validation checks.
 It is loaded and packaged by the main script at runtime.
 
 Author: joelebla@cisco.com
-Version: 1.0.31 (November 9, 2026)
+Version: 1.0.32 (December 8, 2026)
 """
 
 # Future imports for Python 2/3 compatibility
@@ -31,6 +31,7 @@ import errno
 import stat
 import tarfile
 import gzip
+import zlib
 import tempfile
 import uuid
 
@@ -917,6 +918,71 @@ def format_size(size_bytes):
 # Basic Checks
 ###############################################################
 
+# ND 2.1 has no 'acs show nodes'; 'acs cluster all' prints the same facts as a
+# transposed table (one row per attribute, one column per node). It is converted
+# into the 'acs show nodes' layout so the existing parsers work unchanged.
+_CLUSTER_ALL_FIELDS = (
+    ("NAME (*=SELF)", "Name"), ("SERIAL", "SerialNumber"), ("VERSION", "FirmwareVersion"),
+    ("ROLE", "Role"), ("DATANETWORK", "DataNetwork Subnet"),
+    ("MGMTNETWORK", "MgmtNetwork Subnet"), ("STATUS", "Status"),
+)
+
+
+def acs_cluster_all_to_show_nodes(output):
+    """Convert 'acs cluster all' output to 'acs show nodes' format ('' if not parseable)."""
+    nodes = []
+    table = None
+    for line in (output or "").splitlines():
+        if "│" not in line and "|" not in line:
+            continue
+        separator = "│" if "│" in line else "|"
+        cells = [cell.strip() for cell in line.split(separator)[1:-1]]
+        if not cells:
+            continue
+        if cells[0] == "ATTRIBUTES":
+            table = [{} for _ in cells[1:]]
+            nodes.extend(table)
+            continue
+        if table is None:
+            continue
+        for index, value in enumerate(cells[1:len(table) + 1]):
+            table[index][cells[0]] = value
+    nodes = [node for node in nodes if node.get("Name")]
+    if not nodes:
+        return ""
+    rows = []
+    for node in nodes:
+        row = [node.get(source, "") for _, source in _CLUSTER_ALL_FIELDS]
+        if node.get("Self", "").lower() == "true":
+            row[0] = "*" + row[0]
+        rows.append(row)
+    headers = [header for header, _ in _CLUSTER_ALL_FIELDS]
+    widths = [max([len(headers[i])] + [len(row[i]) for row in rows]) for i in range(len(headers))]
+
+    def border(left, middle, right):
+        return left + middle.join("─" * (width + 2) for width in widths) + right
+
+    def cells_line(values):
+        return "│" + "│".join(" " + value.ljust(width) + " " for value, width in zip(values, widths)) + "│"
+
+    lines = [border("┌", "┬", "┐"), cells_line(headers), border("├", "┼", "┤")]
+    for position, row in enumerate(rows):
+        if position:
+            lines.append(cells_line(["-" * width for width in widths]))
+        lines.append(cells_line(row))
+    lines.append(border("└", "┴", "┘"))
+    return "\n".join(lines) + "\n"
+
+
+def acs_show_nodes():
+    """Return 'acs show nodes' output; on ND 2.1 convert 'acs cluster all' instead."""
+    output = run_command("acs show nodes")
+    if "NAME (*=SELF)" in output:
+        return output
+    converted = acs_cluster_all_to_show_nodes(run_command("acs cluster all"))
+    return converted or output
+
+
 def _find_exact(relative_path):
     """Cache lookup that ignores sibling names sharing a prefix (k8-pods.yaml, k8-pods-describe).
 
@@ -983,7 +1049,7 @@ def check_subnet_isolation():
 
     # Get node information
     cmd = "acs show nodes"
-    output = run_command(cmd)
+    output = acs_show_nodes()
     
     if not output:
         print("[WARNING] Could not retrieve node information")
@@ -1230,7 +1296,7 @@ def check_node_status():
     
     # Check node status in the cluster for ALL nodes
     cmd = "acs show nodes"
-    output = run_command(cmd)
+    output = acs_show_nodes()
     
     if output:
         # Parse the output to check status of all nodes in the cluster
@@ -2840,7 +2906,7 @@ def check_ping_reachability():
     
     # Get all other nodes from ACS
     cmd = "acs show nodes"
-    output = run_command(cmd)
+    output = acs_show_nodes()
     
     if not output:
         print("[WARNING] Could not retrieve node information")
@@ -3417,7 +3483,7 @@ def get_cluster_node_count():
     """
     try:
         cmd = "acs show nodes"
-        output = run_command(cmd)
+        output = acs_show_nodes()
         
         if not output:
             print("[WARNING] Could not retrieve node information for node count")
@@ -4755,108 +4821,245 @@ def extract_techsupport_direct(tech_file, node_dir):
     """Legacy wrapper - redirects to optimized version"""
     return extract_techsupport_optimized(tech_file, node_dir)
 
-def extract_techsupport(node_dir, file_name):
-    """Extract tech support file completely in one operation"""
+# Extraction space guard. Field RCA: a 2.9 GB tech
+# support held a logs.tgz that expands to more than 600 GB, so extracting it
+# filled the node's 16 GB /tmp tmpfs. CRI-O 1.18 then leaked an empty
+# /tmp/exec-process-* file on every exec probe, and the node needed manual cleanup.
+EXTRACT_MIN_FREE_BYTES = 1024 ** 3
+EXTRACT_MAX_FREE_BYTES = 4 * 1024 ** 3
+EXTRACT_MIN_FREE_FRACTION = 0.10
+EXTRACT_POLL_SECONDS = 0.5
+EXTRACT_TIMEOUT_SECONDS = 1800
+# Only these nested logs.tgz members are read by checks (CSCwm35992 sm logs).
+NESTED_LOG_PREFIXES = ("logs/k8_infra/sm/",)
+NESTED_LOG_MAX_SCAN_BYTES = 32 * 1024 ** 3
+NESTED_LOG_COPY_CHUNK = 1024 * 1024
+
+
+def _free_bytes(path):
+    stats = os.statvfs(path)
+    return stats.f_bavail * stats.f_frsize
+
+
+def _extraction_reserve_bytes(path):
+    """Free space that extraction must leave untouched on the working filesystem."""
+    stats = os.statvfs(path)
+    fraction = int(stats.f_blocks * stats.f_frsize * EXTRACT_MIN_FREE_FRACTION)
+    return max(EXTRACT_MIN_FREE_BYTES, min(fraction, EXTRACT_MAX_FREE_BYTES))
+
+
+def _kill_process_group(process):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except OSError:
+            break
+        deadline = time.time() + 5
+        while process.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+        if process.poll() is not None:
+            break
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    process.wait()
+
+
+def _run_guarded_extraction(args, cwd, reserve_bytes, timeout=EXTRACT_TIMEOUT_SECONDS):
+    """Run an extraction command in its own process group.
+
+    The whole group is stopped when free space on cwd drops below reserve_bytes
+    or the timeout expires. Returns (returncode, reason, stderr_tail), where
+    reason is None, "space" or "timeout".
+    """
+    import threading
+    import collections
+    stderr_tail = collections.deque(maxlen=20)
+    # Own process group (so the guard can stop tar and gzip together) but the
+    # worker's session, so the controller's session-wide cleanup still reaches it.
+    popen_kwargs = {"cwd": cwd, "stdout": open(os.devnull, "w"), "stderr": subprocess.PIPE,
+                    "preexec_fn": os.setpgrp}
+    process = subprocess.Popen(args, **popen_kwargs)
+
+    def drain():
+        for line in iter(process.stderr.readline, b""):
+            stderr_tail.append(line.decode("utf-8", "replace"))
+
+    reader = threading.Thread(target=drain)
+    reader.daemon = True
+    reader.start()
+    deadline = time.time() + timeout
+    reason = None
     try:
-        file_path = "{0}/{1}".format(node_dir, file_name)
-        
-        print("Extracting tech support file: {0}...".format(file_path))
+        while process.poll() is None:
+            if _free_bytes(cwd) < reserve_bytes:
+                reason = "space"
+                break
+            if time.time() > deadline:
+                reason = "timeout"
+                break
+            time.sleep(EXTRACT_POLL_SECONDS)
+    finally:
+        if process.poll() is None:
+            _kill_process_group(process)
+        popen_kwargs["stdout"].close()
+    reader.join(5)
+    return process.returncode, reason, "".join(stderr_tail)
+
+
+def _remove_node_dir_contents(node_dir, keep=None):
+    keep = os.path.realpath(keep) if keep else None
+    for entry in os.listdir(node_dir):
+        path = os.path.join(node_dir, entry)
+        real_path = os.path.realpath(path)
+        if keep and (real_path == keep or keep.startswith(real_path + os.sep)):
+            continue
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def _extract_nested_logs(node_dir, reserve_bytes):
+    """Extract only the logs.tgz members that checks read, then delete logs.tgz.
+
+    Returns None on success (or when there is no logs.tgz), otherwise a reason.
+    """
+    logs_path = os.path.join(node_dir, "logs.tgz")
+    if not os.path.isfile(logs_path):
+        return None
+    scanned = 0
+    extracted_any = False
+    try:
+        with tarfile.open(logs_path, "r|gz") as archive:
+            for member in archive:
+                in_scope = member.name.lstrip("./").startswith(NESTED_LOG_PREFIXES)
+                # tar stores a directory's contents contiguously, so nothing after
+                # the wanted subtree is needed; skipping the rest avoids reading
+                # hundreds of GB of sparse-log zeros.
+                if extracted_any and not in_scope:
+                    break
+                if member.isreg():
+                    scanned += max(int(member.size), 0)
+                if scanned > NESTED_LOG_MAX_SCAN_BYTES:
+                    return "logs.tgz expands to more than {0}".format(
+                        format_size(NESTED_LOG_MAX_SCAN_BYTES))
+                try:
+                    name = _safe_archive_member_name(member.name)
+                except NDODumpArchiveError:
+                    continue
+                if not (member.isreg() and name.startswith(NESTED_LOG_PREFIXES)):
+                    continue
+                if _free_bytes(node_dir) - int(member.size) < reserve_bytes:
+                    return "not enough free space in {0}".format(node_dir)
+                destination = os.path.join(node_dir, *name.split("/"))
+                parent = os.path.dirname(destination)
+                if not os.path.isdir(parent):
+                    os.makedirs(parent)
+                source = archive.extractfile(member)
+                with open(destination, "wb") as target:
+                    shutil.copyfileobj(source, target, NESTED_LOG_COPY_CHUNK)
+                os.utime(destination, (member.mtime, member.mtime))
+                extracted_any = True
+        return None
+    except (tarfile.TarError, EOFError, IOError, OSError, zlib.error) as e:
+        return "logs.tgz could not be read: {0}".format(e)
+    finally:
+        try:
+            os.remove(logs_path)
+        except OSError:
+            pass
+
+
+def extract_techsupport(node_dir, tech_file):
+    """Extract a tech support into node_dir without filling the working filesystem.
+
+    The archive is read in place (no copy). The outer archive is extracted with
+    tar under a free-space and time guard. From the nested logs.tgz only the
+    members checks use are extracted, and logs.tgz is then deleted.
+    """
+    try:
+        print("Extracting tech support file: {0}...".format(tech_file))
         update_status("running", "Extracting tech support archive", 50)
-        
-        # Check if the file exists
-        if not os.path.exists(file_path):
-            print("[FAIL] Tech support file {0} not found".format(file_path))
+
+        if not os.path.isfile(tech_file):
+            print("[FAIL] Tech support file {0} not found".format(tech_file))
             results["checks"]["techsupport"]["status"] = "FAIL"
-            results["checks"]["techsupport"]["details"].append("Tech support file {0} not found".format(file_path))
+            results["checks"]["techsupport"]["details"].append("Tech support file {0} not found".format(tech_file))
             update_status("error", "Tech support file not found for extraction", 50)
             return
-        
-        # Get tech support file size
-        tech_size = os.path.getsize(file_path)
-        tech_size_human = format_size(tech_size)
-        print("Tech support file size: {0}".format(tech_size_human))
-        
-        # Verify space in /tmp is sufficient (at least 3x tech support size)
-        df_output = run_command("df -B1 /tmp | tail -1")
-        parts = df_output.split()
-        if len(parts) >= 4:
-            available_bytes = int(parts[3])
-            if available_bytes < (tech_size * 3):
-                print("[WARNING] Low space in /tmp directory ({0} available)".format(format_size(available_bytes)))
-                print("This may not be enough for extracting {0} tech support".format(tech_size_human))
-        
-        # EXTRACT: One-step complete extraction
-        print("Extracting complete tech support (this may take a while)...")
-        extract_cmd = "cd {0} && tar -xzf {1}".format(
-            shell_quote(node_dir), shell_quote(file_path))
-        
-        # Use run_extraction_command with timeout and proper process management
-        success = run_extraction_command(extract_cmd, timeout=1800)
-        
-        if not success:
+
+        tech_size = os.path.getsize(tech_file)
+        reserve = _extraction_reserve_bytes(node_dir)
+        print("Tech support file size: {0}; {1} free in {2}; extraction stops below {3} free".format(
+            format_size(tech_size), format_size(_free_bytes(node_dir)), node_dir, format_size(reserve)))
+
+        returncode, reason, stderr_tail = _run_guarded_extraction(
+            ["tar", "-xzf", tech_file], node_dir, reserve)
+        if returncode != 0 and reason is None:
             print("[WARNING] Complete extraction failed, trying alternative method")
-            alt_extract_cmd = "cd {0} && tar -xf {1}".format(
-                shell_quote(node_dir), shell_quote(file_path))
-            success = run_extraction_command(alt_extract_cmd, timeout=1800)
-            
-            if not success:
-                print("[FAIL] All extraction methods failed")
-                results["checks"]["techsupport"]["status"] = "FAIL"
-                results["checks"]["techsupport"]["details"].append("Failed to extract tech support")
-                update_status("error", "Failed to extract tech support", 60)
-                return
-        
-        # Check for logs directory
-        logs_path = "{0}/logs.tgz".format(node_dir)
-        logs_dir = "{0}/logs".format(node_dir)
-        
-        # If we find logs.tgz, extract it
-        if os.path.exists(logs_path):
-            print("Found logs.tgz, extracting...")
-            logs_extract_cmd = "cd {0} && tar -xzf logs.tgz".format(shell_quote(node_dir))
-            success = run_extraction_command(logs_extract_cmd, timeout=1800)
-            
-            if not success:
-                print("[WARNING] logs.tgz extraction failed, trying alternative method")
-                logs_extract_cmd = "cd {0} && tar -xf logs.tgz".format(shell_quote(node_dir))
-                success = run_extraction_command(logs_extract_cmd, timeout=1800)
-        
-        # Verify extraction results by checking for expected directories
-        extracted_dirs = []
-        try:
-            if sys.version_info[0] < 3:
-                # Python 2.7 approach
-                for _, dirnames, _ in os.walk(node_dir):
-                    extracted_dirs = dirnames
-                    break
+            _remove_node_dir_contents(node_dir, tech_file)
+            returncode, reason, stderr_tail = _run_guarded_extraction(
+                ["tar", "-xf", tech_file], node_dir, reserve)
+
+        if reason is not None:
+            _remove_node_dir_contents(node_dir, tech_file)
+            if reason == "space":
+                detail = ("Tech support extraction stopped to keep at least {0} free in {1}; "
+                          "checks that read the tech support could not be performed".format(
+                              format_size(reserve), node_dir))
             else:
-                # Python 3.x approach
-                extracted_dirs = next(os.walk(node_dir))[1]
-        except (StopIteration, Exception) as e:
-            pass
-            
+                detail = ("Tech support extraction did not finish within {0} seconds; "
+                          "checks that read the tech support could not be performed".format(
+                              EXTRACT_TIMEOUT_SECONDS))
+            print("[WARNING] {0}".format(detail))
+            results["checks"]["techsupport"]["status"] = "WARNING"
+            results["checks"]["techsupport"]["details"].append(detail)
+            update_status("running", "Tech support extraction stopped", 60)
+            return
+
+        if returncode != 0:
+            _remove_node_dir_contents(node_dir, tech_file)
+            print("[FAIL] All extraction methods failed: {0}".format(stderr_tail.strip()))
+            results["checks"]["techsupport"]["status"] = "FAIL"
+            results["checks"]["techsupport"]["details"].append("Failed to extract tech support")
+            update_status("error", "Failed to extract tech support", 60)
+            return
+
+        extracted_dirs = [entry for entry in os.listdir(node_dir)
+                          if os.path.isdir(os.path.join(node_dir, entry))]
         if not extracted_dirs:
             print("[FAIL] No directories found after extraction")
             results["checks"]["techsupport"]["status"] = "FAIL"
             results["checks"]["techsupport"]["details"].append("No directories found after extraction")
             update_status("error", "No directories found after extraction", 60)
             return
-            
+
         print("[PASS] Successfully extracted tech support with {0} directories".format(len(extracted_dirs)))
-        
-        # Set specific PASS details based on operation (select vs generate)
-        # Check if this was generated or selected based on script command line args
-        operation = "select"  # Default to select
+
+        operation = "select"
         if len(sys.argv) > 1:
             operation = sys.argv[1]
-            
         if operation == "generate":
             results["checks"]["techsupport"]["details"] = ["Tech support generated and extracted successfully"]
         else:
             results["checks"]["techsupport"]["details"] = ["Tech support extracted successfully"]
-            
+
+        nested_problem = _extract_nested_logs(node_dir, reserve)
+        if nested_problem:
+            detail = ("Nested logs.tgz was not extracted ({0}); checks that read node logs "
+                      "could not be performed".format(nested_problem))
+            print("[WARNING] {0}".format(detail))
+            results["checks"]["techsupport"]["status"] = "WARNING"
+            results["checks"]["techsupport"]["details"].append(detail)
+
         update_status("running", "Tech support extraction complete", 90)
-        
+
     except Exception as e:
         print("[FAIL] Error extracting tech support file: {0}".format(str(e)))
         results["checks"]["techsupport"]["status"] = "FAIL"
@@ -5930,6 +6133,28 @@ def cleanup_processes():
     except Exception as e:
         print("Error during process cleanup: {0}".format(str(e)))
 
+class _WriteFailureTolerantStream(object):
+    """Keep the worker running when its log file rejects writes (e.g. /tmp full)."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data):
+        try:
+            return self._stream.write(data)
+        except (IOError, OSError):
+            return 0
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except (IOError, OSError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 ###############################################################
 # Main Function
 ###############################################################
@@ -5938,6 +6163,10 @@ def main():
     """Main worker function using single extraction approach"""
     global NODE_NAME, RESULTS_FILE, STATUS_FILE, BASE_DIR, PRELOADED_COMMANDS
     signal.signal(signal.SIGINT, signal_handler)
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name)
+        if not isinstance(stream, _WriteFailureTolerantStream):
+            setattr(sys, stream_name, _WriteFailureTolerantStream(stream))
 
     # Optional argv[5]: override BASE_DIR so all output stays in a caller-specified
     # directory (used by the 4.1.x local-execution path to keep everything inside the
@@ -6024,22 +6253,13 @@ def main():
             # Python 3.x approach
             os.makedirs(node_dir, exist_ok=True)
         
-        # Copy the tech support file to the working directory
-        file_name = os.path.basename(tech_file)
-        dest_path = "{0}/{1}".format(node_dir, file_name)
         # Leftovers from an interrupted run would otherwise mix into this run's checks.
         _clear_stale_node_dir(node_dir, tech_file)
-        
-        print("Copying {0} to {1}...".format(tech_file, dest_path))
-        if os.path.realpath(tech_file) == os.path.realpath(dest_path):
-            print("Tech support is already in the working directory; copy not required")
-        else:
-            shutil.copy2(tech_file, dest_path)
-        if not os.path.isfile(dest_path):
-            raise Exception("Tech support copy did not create {0}".format(dest_path))
-        
-        # Extract the tech support file
-        extract_techsupport(node_dir, file_name)
+
+        # Extract in place from the source archive: a copy in /tmp would only add
+        # the archive's size to the extraction footprint.
+        dest_path = tech_file
+        extract_techsupport(node_dir, tech_file)
         if os.environ.get("ND_PREUPGRADE_COLLECT_NDO") == "1":
             results["ndo_dump"] = collect_ndo_dump_after_extraction(
                 node_dir, BASE_DIR, NODE_NAME,
