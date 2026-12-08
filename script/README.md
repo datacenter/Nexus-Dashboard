@@ -4,7 +4,7 @@ The script checks for issues that are known to have an impact to the success of 
 
 The script can be run from any Linux server with the required dependencies. If ACI APICs are available and have connectivity towards the ND management address, the script can be run from an APIC as these devices already contain all dependencies required to run the script. The script **cannot** be run from the Nexus Dashboard itself.
 
-- The script can be run against any ND versions starting from Version 2.1.
+- The script can be run against any ND versions starting from Version 2.1. On ND 2.1, which has no `acs show nodes`, nodes are discovered with `acs cluster all`.
 - Due to a /tmp permissions discrepancy in ND version 4.1.1g, running the script against 4.1.1g setup triggers a new mode where the tech supports are downloaded to the local host that is running the script. This behavior is specific to 4.1.1g setups and does not apply to any other version.
 - Port 443 connectivity is required between the host running the script and the Nexus Dashboard cluster for API related checks to run successfully. If Port 443 is not open, the API related checks will not work, but all other checks will complete successfully.
 - **NDO / MSO validation (optional, `--ndo`):** the two base files plus `ndo_preupgrade.py` validate Nexus Dashboard Orchestrator (NDO, formerly MSO). This includes live from an ND cluster, offline from a techsupport or backup, and migration utilities for legacy MSO backups. NDO modes need **Python 3.8 or later** and no extra packages. See [NDO validation](#ndo-validation-optional---ndo).
@@ -413,6 +413,7 @@ The input file is never modified.
   - preferred-group shadow EPGs;
   - SR-MPLS L3Out dependency order;
   - tenant/site associations;
+  - tenant display name mismatches on ND 3.2.2, 4.1.1, and 4.2.1 upgrade paths;
   - CloudSec UDP port control;
   - application-policy reference ownership.
 

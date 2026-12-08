@@ -5,7 +5,7 @@ Must sit next to ND-Preupgrade-Validation.py; loaded only for --ndo modes.
 import sys
 
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.31-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.32-ndo-addon.1"
 
 
 def bind_controller(controller):
@@ -1407,7 +1407,13 @@ def _ndo_ndo_checks_ndo_defect_validation__select_upgrade_path(source_release, c
             first_hops = 'ND 3.1.1, then ND 3.2.2m' if legacy else 'ND 3.2.2m'
             description = 'First hop to {0}, then {1}'.format(first_hops, _ndo_ndo_checks_ndo_defect_validation__TARGET_UPGRADE_DESCRIPTION)
             reason = 'The source requires {0} before the reviewed target.'.format(first_hops)
-        return _ndo_ndo_checks_ndo_defect_validation__UpgradePath(source, classification, _ndo_ndo_checks_ndo_defect_validation___rule_ids_for_path(classification, source_family=family), True, 'high', reason, description)
+        rule_ids = _ndo_ndo_checks_ndo_defect_validation___rule_ids_for_path(classification, source_family=family)
+        if (family, version[:3]) not in (
+            ('ND', (3, 2, 2)), ('ND', (4, 1, 1)), ('ND', (4, 2, 1)),
+            ('NDO', (4, 4, 3)), ('NDO', (5, 1, 0)), ('NDO', (5, 2, 1)),
+        ):
+            rule_ids = tuple(rule_id for rule_id in rule_ids if rule_id != 'tenant-display-name-mismatch')
+        return _ndo_ndo_checks_ndo_defect_validation__UpgradePath(source, classification, rule_ids, True, 'high', reason, description)
     if classification == _ndo_ndo_checks_ndo_defect_validation__CURRENT:
         return _ndo_ndo_checks_ndo_defect_validation__UpgradePath(source, _ndo_ndo_checks_ndo_defect_validation__CURRENT, (), True, 'high', 'The source is already at or beyond the recommended target.', _ndo_ndo_checks_ndo_defect_validation__CURRENT_TARGET_DESCRIPTION)
     return _ndo_ndo_checks_ndo_defect_validation__UpgradePath(source, _ndo_ndo_checks_ndo_defect_validation__UNSUPPORTED, (), False, 'unsupported', 'The labelled release is outside the reviewed release mapping.', 'Release is recognized but not covered by this review')
@@ -3009,6 +3015,75 @@ def _ndo_ndo_checks_ndo_defect_validation___evaluate_tenant_site_association_rul
         return _ndo_ndo_checks_ndo_defect_validation___decision(rule, _ndo_ndo_checks_ndo_defect_validation__NOT_EVALUABLE, 'Tenant site-association evidence is incomplete or malformed.', (), 0, inspected, document_count)
     return _ndo_ndo_checks_ndo_defect_validation___decision(rule, _ndo_ndo_checks_ndo_defect_validation__CLEAR, 'Every supported tenant site association resolves in the authoritative site inventory.', (), 0, inspected, document_count)
 
+_ndo_ndo_checks_ndo_defect_validation__TENANT_DISPLAY_NAME_RECOMMENDATION = (
+    'Open a Cisco TAC service request before upgrading and reference CSCwx79343.'
+)
+
+@_ndo_ndo_checks_ndo_defect_validation___register_rule(
+    rule_id='tenant-display-name-mismatch',
+    customer_name='Tenant display name mismatch',
+    issue_message='A tenant display name differs from its name. After upgrade, a template can still reference a tenant ID that is no longer present.',
+    predicate='A document in msc.tenant has nonblank name and displayName strings that differ in an exact comparison.',
+    remediation=_ndo_ndo_checks_ndo_defect_validation__TENANT_DISPLAY_NAME_RECOMMENDATION,
+    limitations=('The check reads persisted tenant names from the backup and identifies potential upgrade exposure.',),
+    applicable_paths=(_ndo_ndo_checks_ndo_defect_validation__H2,),
+    safe_for_unknown_release=False,
+    source_families=('ND', 'NDO'),
+    locator_fields=(
+        _ndo_ndo_checks_ndo_defect_validation__CustomerLocator('Tenant name', ('tenant_name',)),
+        _ndo_ndo_checks_ndo_defect_validation__CustomerLocator('Display name', ('display_name',)),
+    ),
+)
+def _ndo_ndo_checks_ndo_defect_validation___evaluate_tenant_display_name_rule(rule, collections, stats):
+    inspected = ('tenant',)
+    document_count = _ndo_ndo_checks_ndo_defect_validation___document_count(stats, inspected)
+    if 'tenant' not in collections:
+        return _ndo_ndo_checks_ndo_defect_validation___decision(
+            rule, _ndo_ndo_checks_ndo_defect_validation__NOT_EVALUABLE,
+            'The tenant collection required to compare name and displayName is missing.',
+            (), 0, inspected, document_count,
+        )
+
+    affected = _ndo_ndo_checks_ndo_defect_validation___AffectedIdentities()
+    incomplete = False
+    for tenant in collections['tenant']:
+        name, display_name = tenant.get('name'), tenant.get('displayName')
+        if not all(isinstance(value, str) and value.strip() for value in (name, display_name)):
+            incomplete = True
+            continue
+        if name == display_name:
+            continue
+        # Preserve whitespace differences when the report normalizes spacing.
+        name, display_name = (
+            repr(value).replace(' ', r'\x20')
+            if value != _ndo_ndo_checks_ndo_defect_validation___safe_text(value) else value
+            for value in (name, display_name)
+        )
+        affected.add({
+            'object_type': 'tenant',
+            'tenant_name': name,
+            'display_name': display_name,
+            'tenant_id': _ndo_ndo_checks_ndo_defect_validation___unambiguous_identifier(tenant, ('_id', 'id')),
+        })
+
+    incomplete_reason = 'One or more tenant records lack a usable name or displayName.'
+    if affected.count:
+        return _ndo_ndo_checks_ndo_defect_validation___decision(
+            rule, _ndo_ndo_checks_ndo_defect_validation__MATCHED,
+            'Found {0} tenant(s) whose displayName differs from name.'.format(affected.count),
+            affected.objects, affected.count, inspected, document_count,
+            coverage_incomplete=incomplete, coverage_reason=incomplete_reason if incomplete else '',
+        )
+    if incomplete:
+        return _ndo_ndo_checks_ndo_defect_validation___decision(
+            rule, _ndo_ndo_checks_ndo_defect_validation__NOT_EVALUABLE,
+            incomplete_reason, (), 0, inspected, document_count,
+        )
+    return _ndo_ndo_checks_ndo_defect_validation___decision(
+        rule, _ndo_ndo_checks_ndo_defect_validation__CLEAR,
+        'All tenant display names match their names.', (), 0, inspected, document_count,
+    )
+
 @_ndo_ndo_checks_ndo_defect_validation___register_rule(rule_id='cloudsec-udp-port-control-enabled', customer_name='CloudSec UDP port-control compatibility', issue_message='CloudSec UDP Port Control is enabled in a site group.', predicate='A supported siteGroup document stores the exact JSON boolean true at sitegroup.apic.cloudsecudpportctrl. False or an absent setting is clear only when the surrounding site-group structure is supported.', remediation='Disable CloudSec on the affected sites. Then open the listed site group and disable CloudSec UDP Port Control. Save and deploy the supported configuration change, generate a new backup, and rerun validation. If CloudSec cannot be disabled safely or NDO prevents the change, open a Cisco TAC service request. Upload the generated pre-upgrade support archive (preupgrade-support_<timestamp>.tgz), which includes the terminal output, validation results, and NDO configuration-check diagnostics. Also upload the customer tech-support archive(s) used for validation. For legacy Nexus Dashboard or MSO deployments, upload the separate NDO/MSO tech-support archive as well.', limitations=('The check uses the dedicated siteGroup collection and its persisted lowercase field names; similarly named per-site fields are not equivalent evidence.', 'The product fix adds pre-upgrade validation and does not automatically disable an existing configuration.', 'A missing or malformed site-group collection is not reported as clear.'), applicable_paths=(_ndo_ndo_checks_ndo_defect_validation__H2,), safe_for_unknown_release=False, source_families=('NDO', 'ND'), locator_fields=(_ndo_ndo_checks_ndo_defect_validation__CustomerLocator('Site group', ('site_group',)), _ndo_ndo_checks_ndo_defect_validation__CustomerLocator('Setting', ('setting',))))
 def _ndo_ndo_checks_ndo_defect_validation___evaluate_cloudsec_udp_port_control_rule(rule, collections, stats):
     inspected = ('siteGroup',)
@@ -4310,7 +4385,8 @@ def _ndo_ndo_checks_ndo_defect_validation___customer_locator_text(value, preserv
 
 def _ndo_ndo_checks_ndo_defect_validation___customer_text(value, preserve_spacing=False):
     text = _ndo_ndo_checks_ndo_defect_validation___bounded_customer_text(value, preserve_spacing=preserve_spacing)
-    text = _ndo_ndo_checks_ndo_defect_validation__re.sub('CSC[a-z]{2}\\d{5}', '[internal reference]', text, flags=_ndo_ndo_checks_ndo_defect_validation__re.IGNORECASE)
+    if text != _ndo_ndo_checks_ndo_defect_validation__TENANT_DISPLAY_NAME_RECOMMENDATION:
+        text = _ndo_ndo_checks_ndo_defect_validation__re.sub('CSC[a-z]{2}\\d{5}', '[internal reference]', text, flags=_ndo_ndo_checks_ndo_defect_validation__re.IGNORECASE)
     for rule in _ndo_ndo_checks_ndo_defect_validation__RULE_CATALOG:
         text = _ndo_ndo_checks_ndo_defect_validation__re.sub(_ndo_ndo_checks_ndo_defect_validation__re.escape(rule.rule_id), '[internal rule]', text, flags=_ndo_ndo_checks_ndo_defect_validation__re.I)
     return text
@@ -7137,7 +7213,10 @@ class _ndo_ndo_integration__IntegrationContext:
             _ndo_ndo_integration__logger.exception('Combined ND/NDO validation failed')
             print('NDO validation could not be completed: {0}'.format(error))
             component = {'status': 'INCOMPLETE', 'customer_actions': ['Collect a fresh NDO techsupport and rerun validation.']}
-            _ndo_unified__publish_evidence(root, component)
+            try:
+                _ndo_unified__publish_evidence(root, component)
+            except (OSError, ValueError):
+                _ndo_ndo_integration__logger.exception('Could not publish NDO evidence for the incomplete run')
             _controller.generate_report(*(self.report_args or (results, version, 'FAIL', None, None)), ndo=component)
         finally:
             try:
@@ -7359,29 +7438,49 @@ def _ndo_unified__validate_suite(validate, *args, **kwargs):
         _ndo_unified__retain_all.reset(token)
 
 def _ndo_unified__publish_evidence(root, component):
-    source = root / 'diagnostics' / 'ndo'
+    parent = root / 'diagnostics'
+    source = parent / 'ndo'
     destination = root / 'ndo-evidence'
-    if source.exists():
-        if source.is_symlink() or not source.is_dir() or destination.is_symlink():
-            raise ValueError('Unsafe NDO evidence directory')
-        if destination.exists():
-            if not destination.is_dir():
-                raise ValueError('Unsafe NDO evidence destination')
-            # Repeated runs retain previously collected archives, as the base does.
-            for child in source.iterdir():
-                target = destination / child.name
-                if child.is_symlink() or not child.is_file() or target.is_symlink():
-                    raise ValueError('Unsafe NDO evidence file')
-                child.replace(target)
-            source.rmdir()
+    if parent.is_symlink() or source.is_symlink():
+        raise ValueError('Unsafe NDO evidence directory')
+    if not source.exists():
+        return
+    if not source.is_dir() or destination.is_symlink():
+        raise ValueError('Unsafe NDO evidence directory')
+    if destination.exists() and not destination.is_dir():
+        raise ValueError('Unsafe NDO evidence destination')
+
+    # Legacy collection stores archives under node directories. Check the
+    # whole tree before moving any evidence, with parents checked first.
+    directories = []
+    files = []
+    for child in sorted(source.rglob('*')):
+        target = destination / child.relative_to(source)
+        if child.is_symlink() or target.is_symlink():
+            raise ValueError('Unsafe NDO evidence file')
+        if child.is_dir() and (not target.exists() or target.is_dir()):
+            directories.append((child, target))
+        elif child.is_file() and (not target.exists() or target.is_file()):
+            files.append((child, target))
         else:
-            source.rename(destination)
-        parent = root / 'diagnostics'
-        if not any(parent.iterdir()):
-            parent.rmdir()
-        backup = component.get('backup', {})
-        if backup.get('path'):
-            backup['path'] = str(destination / _ndo_ndo_integration__Path(backup['path']).name)
+            raise ValueError('Unsafe NDO evidence file')
+    if destination.exists():
+        for _, target in directories:
+            target.mkdir(mode=0o700, exist_ok=True)
+        for child, target in files:
+            child.replace(target)
+        for child, _ in reversed(directories):
+            child.rmdir()
+        source.rmdir()
+    else:
+        source.rename(destination)
+    if not any(parent.iterdir()):
+        parent.rmdir()
+    backup = component.get('backup', {})
+    if backup.get('path'):
+        path = _ndo_ndo_integration__Path(backup['path'])
+        if source in path.parents:
+            backup['path'] = str(destination / path.relative_to(source))
 
 def _ndo_unified__component(suite):
     token = _ndo_unified__retain_all.set(True)
@@ -7406,6 +7505,8 @@ def _ndo_unified__safe(value):
     return ' '.join(_ndo_ndo_integration__re.sub(r'[\x00-\x1f\x7f-\x9f]+', ' ', str(value)).split())
 
 def _ndo_unified__status(status):
+    if status == 'WARNING - ATTENTION REQUIRED':
+        status = 'WARNING'
     if status in ('PASS', 'NOT_APPLICABLE', 'ABSENT', 'CLEAR', 'SKIPPED'):
         return 'PASS', 'complete'
     if status in ('FAIL', 'WARNING'):
@@ -9917,7 +10018,8 @@ def _ndo_ndo_checks_ndo_validation_suite___safe_customer_text(value, limit=512):
     value = _ndo_ndo_checks_ndo_validation_suite___CONTROL_RE.sub(' ', value)
     value = _ndo_ndo_checks_ndo_validation_suite___UUID_RE.sub('[internal reference]', value)
     value = _ndo_ndo_checks_ndo_validation_suite___OBJECT_ID_RE.sub('[internal reference]', value)
-    value = _ndo_ndo_checks_ndo_validation_suite__re.sub('\\bCSC[a-z]{2}\\d{5}\\b', '[internal reference]', value, flags=_ndo_ndo_checks_ndo_validation_suite__re.IGNORECASE)
+    if value != _ndo_ndo_checks_ndo_defect_validation__TENANT_DISPLAY_NAME_RECOMMENDATION:
+        value = _ndo_ndo_checks_ndo_validation_suite__re.sub('\\bCSC[a-z]{2}\\d{5}\\b', '[internal reference]', value, flags=_ndo_ndo_checks_ndo_validation_suite__re.IGNORECASE)
     return ' '.join(value.split())[:limit]
 
 def _ndo_ndo_checks_ndo_validation_suite___failure_validation(phase):
