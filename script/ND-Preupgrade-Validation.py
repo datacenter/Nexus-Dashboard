@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.31 (November 9, 2026)
+Version: 1.0.32 (December 8, 2026)
 """
 
 import re
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.31-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.32-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -1085,7 +1085,9 @@ class NDNodeManager:
 
             # Estimate extracted size (compressed .tgz typically expands 2-3x, use 3x to be safe)
             # NOTE: Worker script extracts directly from source (e.g., /techsupport/) to /tmp
-            #       WITHOUT copying the .tgz file first, so we only account for extraction space
+            #       WITHOUT copying the .tgz file first, so we only account for extraction space.
+            #       This is only a pre-filter: a nested logs.tgz can expand >100x, so the
+            #       worker enforces its own free-space guard while extracting.
             estimated_extracted_size_gb = tech_support_size_gb * 3
 
             # Calculate projected usage
@@ -1321,13 +1323,20 @@ class NDNodeManager:
             # Parse the node output
             logger.debug("Node output to parse: " + node_output)
             self.nodes = self._parse_node_output(node_output)
+            if not self.nodes:
+                logger.info("'acs show nodes' gave no nodes; trying 'acs cluster all' (ND 2.1)")
+                process = _run_bounded(self.build_ssh_command(self.nd_ip, "acs cluster all"))
+                if process.returncode == 0:
+                    converted = acs_cluster_all_to_show_nodes(process.stdout.decode('utf-8', 'replace'))
+                    logger.debug("Converted 'acs cluster all' output: " + converted)
+                    self.nodes = self._parse_node_output(converted)
             self.discovered_nodes = [dict(node) for node in self.nodes]
 
             # If we didn't get any nodes, inform the user instead of using hardcoded values
             if not self.nodes:
                 logger.warning("No nodes were discovered from the Nexus Dashboard")
                 print(f"{FAIL} Unable to discover nodes from Nexus Dashboard.")
-                print("Please check that the node discovery command 'acs show nodes' works correctly.")
+                print("Please check that the node discovery command 'acs show nodes' (ND 2.1: 'acs cluster all') works correctly.")
                 print("If this issue persists, contact Cisco TAC for assistance.")
 
             return self.nodes
@@ -2120,6 +2129,101 @@ class TechSupportManager:
             logger.exception(f"Error generating tech support on node {node['name']}: {str(e)}")
             return None
 
+# ND 2.1 has no 'acs show nodes'; 'acs cluster all' prints the same facts as a
+# transposed table (one row per attribute, one column per node). It is converted
+# into the 'acs show nodes' layout so the existing parsers work unchanged.
+_CLUSTER_ALL_FIELDS = (
+    ("NAME (*=SELF)", "Name"), ("SERIAL", "SerialNumber"), ("VERSION", "FirmwareVersion"),
+    ("ROLE", "Role"), ("DATANETWORK", "DataNetwork Subnet"),
+    ("MGMTNETWORK", "MgmtNetwork Subnet"), ("STATUS", "Status"),
+)
+
+
+def acs_cluster_all_to_show_nodes(output):
+    """Convert 'acs cluster all' output to 'acs show nodes' format ('' if not parseable)."""
+    nodes = []
+    table = None
+    for line in (output or "").splitlines():
+        if "\u2502" not in line and "|" not in line:
+            continue
+        separator = "\u2502" if "\u2502" in line else "|"
+        cells = [cell.strip() for cell in line.split(separator)[1:-1]]
+        if not cells:
+            continue
+        if cells[0] == "ATTRIBUTES":
+            table = [{} for _ in cells[1:]]
+            nodes.extend(table)
+            continue
+        if table is None:
+            continue
+        for index, value in enumerate(cells[1:len(table) + 1]):
+            table[index][cells[0]] = value
+    nodes = [node for node in nodes if node.get("Name")]
+    if not nodes:
+        return ""
+    rows = []
+    for node in nodes:
+        row = [node.get(source, "") for _, source in _CLUSTER_ALL_FIELDS]
+        if node.get("Self", "").lower() == "true":
+            row[0] = "*" + row[0]
+        rows.append(row)
+    headers = [header for header, _ in _CLUSTER_ALL_FIELDS]
+    widths = [max([len(headers[i])] + [len(row[i]) for row in rows]) for i in range(len(headers))]
+
+    def border(left, middle, right):
+        return left + middle.join("\u2500" * (width + 2) for width in widths) + right
+
+    def cells_line(values):
+        return "\u2502" + "\u2502".join(" " + value.ljust(width) + " " for value, width in zip(values, widths)) + "\u2502"
+
+    lines = [border("\u250c", "\u252c", "\u2510"), cells_line(headers), border("\u251c", "\u253c", "\u2524")]
+    for position, row in enumerate(rows):
+        if position:
+            lines.append(cells_line(["-" * width for width in widths]))
+        lines.append(cells_line(row))
+    lines.append(border("\u2514", "\u2534", "\u2518"))
+    return "\n".join(lines) + "\n"
+
+
+# Remote workers launched by this run, so Ctrl-C can stop them. A stopped
+# controller would otherwise leave a detached worker (and its tech support
+# extraction) running in the node's /tmp.
+_ACTIVE_REMOTE_WORKERS = {}
+_ACTIVE_REMOTE_WORKERS_LOCK = threading.Lock()
+
+
+def _register_remote_worker(script_manager, node, remove_files):
+    with _ACTIVE_REMOTE_WORKERS_LOCK:
+        _ACTIVE_REMOTE_WORKERS[node['name']] = (script_manager, node, remove_files)
+
+
+def _forget_remote_workers():
+    with _ACTIVE_REMOTE_WORKERS_LOCK:
+        _ACTIVE_REMOTE_WORKERS.clear()
+
+
+def _stop_remote_workers(timeout=60):
+    """Stop every registered remote worker (and remove its files unless debugging)."""
+    with _ACTIVE_REMOTE_WORKERS_LOCK:
+        entries = list(_ACTIVE_REMOTE_WORKERS.values())
+        _ACTIVE_REMOTE_WORKERS.clear()
+    if not entries:
+        return
+    try:
+        print(f"Stopping validation workers on {len(entries)} node(s)...")
+    except Exception:
+        pass
+    threads = []
+    for script_manager, node, remove_files in entries:
+        thread = threading.Thread(target=script_manager.cleanup_node_directory, args=(node,),
+                                  kwargs={'remove_files': remove_files}, daemon=True)
+        thread.start()
+        threads.append(thread)
+    deadline = time.time() + timeout
+    for thread in threads:
+        thread.join(max(0, deadline - time.time()))
+
+
 class WorkerScriptManager:
     """Manages the deployment and execution of worker scripts on nodes"""
     
@@ -2522,7 +2626,7 @@ class WorkerScriptManager:
             logger.debug(f"Executing worker script on {node['name']}")
             ndo_worker_env = "env ND_PREUPGRADE_COLLECT_NDO=1 " if _NDO_CONTEXT else ""
             # The remote command sits in local double quotes; escape $! so the remote shell expands it.
-            cmd = self.node_manager.build_ssh_command(node['ip'], f"cd {self.base_dir} && echo '[Starting worker script at $(date)]' > {node['name']}_output.log 2>&1 && echo 'Executing: {python_cmd} -u {script_path} {operation} {tech_support_path} {nd_version} {node['name']}' >> {node['name']}_output.log 2>&1 && {{ setsid nohup {ndo_worker_env}{python_cmd} -u {script_path} {operation} {tech_support_path} {nd_version} {node['name']} < /dev/null >> {node['name']}_output.log 2>&1 & echo \\$!; }}")
+            cmd = self.node_manager.build_ssh_command(node['ip'], f"cd {self.base_dir} && echo '[Starting worker script at $(date)]' > {node['name']}_output.log 2>&1 && echo 'Executing: {python_cmd} -u {script_path} {operation} {tech_support_path} {nd_version} {node['name']}' >> {node['name']}_output.log 2>&1 && {{ setsid nohup {ndo_worker_env}{python_cmd} -u {script_path} {operation} {tech_support_path} {nd_version} {node['name']} < /dev/null >> {node['name']}_output.log 2>&1 & echo \\$! > {node['name']}_worker.pid; cat {node['name']}_worker.pid; }}")
             success, stdout, stderr = execute_ssh_with_retry(cmd, "execute worker script")
             
             process_id = stdout.strip()
@@ -2592,12 +2696,23 @@ class WorkerScriptManager:
             log_file = f"{self.base_dir}/{node['name']}_output.log"
             results_file = f"{self.base_dir}/{node['name']}_results.json"
             status_file = f"{self.base_dir}/{node['name']}_status.json"
-            logs_tgz = f"{self.base_dir}/{node['name']}/logs.tgz"
+            pid_file = f"{self.base_dir}/{node['name']}_worker.pid"
             
             # Single compound SSH command to get all status information at once
             # This replaces 6+ separate SSH calls with just 1
             compound_cmd = f"""
             echo "=== STATUS_CHECK_START ===" &&
+            
+            # Worker liveness, read before the results file so a worker that saved
+            # results and exited is never reported as exited without results.
+            # Zombies count as exited: rescue-user's container does not reap orphans.
+            if test -s {pid_file}; then
+                worker_state=\\$(cut -d' ' -f3 /proc/\\$(cat {pid_file})/stat 2>/dev/null)
+                case \\$worker_state in
+                    ''|Z|X) echo WORKER:exited ;;
+                    *) echo WORKER:running ;;
+                esac
+            fi &&
             
             # Check for completion markers
             if test -f {log_file}; then
@@ -2633,11 +2748,6 @@ class WorkerScriptManager:
             if test -f {log_file}; then
                 echo "LOG_TAIL:"
                 tail -100 {log_file}
-            fi &&
-            
-            # Check if logs.tgz exists
-            if test -f {logs_tgz}; then
-                echo "LOGS_TGZ:exists"
             fi &&
             
             # Check status file
@@ -2714,11 +2824,25 @@ class WorkerScriptManager:
             # Parse log content for status
             log_content = ""
             if "LOG_TAIL:" in output:
-                log_content = output.split("LOG_TAIL:")[1].split("LOGS_TGZ:")[0] if "LOGS_TGZ:" in output else output.split("LOG_TAIL:")[1].split("STATUS_FILE:")[0]
+                log_content = output.split("LOG_TAIL:")[1].split("STATUS_FILE:")[0]
                 log_content = log_content.strip()
             
+            # The worker cannot finish once its process is gone; without this the
+            # last progress line would be reported until the monitoring timeout.
+            if "WORKER:exited" in output:
+                tail = "\n".join(log_content.splitlines()[-15:]) or "No worker output was recorded."
+                logger.error(f"Worker on {node['name']} exited without producing results")
+                return {
+                    "status": "error",
+                    "current_operation": "Worker exited without producing results",
+                    "progress": 0,
+                    "error": True,
+                    "error_details": "The worker process on this node exited without saving results. "
+                                     "Last worker output:\n" + tail,
+                }
+            
             # Check tech support extraction status
-            if "LOGS_TGZ:exists" in output or "Tech support extraction complete" in log_content:
+            if "Tech support extraction complete" in log_content:
                 logger.info(f"Extraction complete for {node['name']} based on status check")
                 return {"status": "running", "current_operation": "Tech support extraction complete", "progress": 80}
             
@@ -2984,8 +3108,11 @@ class WorkerScriptManager:
             logger.exception(f"Error collecting output log from node {node['name']}: {str(e)}")
             return False
 
-    def cleanup_node_directory(self, node, stagger_delay=0):
-        """Clean up the worker script directory on a node with retry logic and staggered start"""
+    def cleanup_node_directory(self, node, stagger_delay=0, remove_files=True):
+        """Stop the node's worker and remove the worker directory (retry logic, staggered start).
+
+        With remove_files=False only the worker process group is stopped.
+        """
         import time
         
         # Add stagger delay to spread out parallel SSH connections
@@ -3019,7 +3146,15 @@ class WorkerScriptManager:
                 
                 return False, stdout.decode('utf-8'), stderr.decode('utf-8')
             
-            cmd = self.node_manager.build_ssh_command(node['ip'], f"rm -rf {self.base_dir}")
+            # The worker is a setsid session leader (session ID = its PID). Its tar
+            # runs in a separate process group of the same session, so stop the
+            # whole session, not just the worker's process group.
+            pid_file = f"{self.base_dir}/{node['name']}_worker.pid"
+            remote = (f"if test -s {pid_file}; then p=\\$(cat {pid_file}); m=\\$(ps -o pid= -s \\$p); "
+                      f"if test -n \\\"\\$m\\\"; then kill -s TERM \\$m 2>/dev/null; sleep 2; "
+                      f"kill -s KILL \\$(ps -o pid= -s \\$p) 2>/dev/null; fi; fi; ")
+            remote += f"rm -rf {self.base_dir}" if remove_files else "true"
+            cmd = self.node_manager.build_ssh_command(node['ip'], remote)
             success, stdout, stderr = execute_ssh_with_retry(cmd, "cleanup temporary files")
             
             if success:
@@ -3109,9 +3244,11 @@ def display_check_results(nodes_to_monitor, script_manager):
     # Determine optimal concurrency for monitoring
     max_monitor_threads = min(len(nodes_to_monitor), 10)  # Cap at 10 threads
     
+    # Last operation printed per node, so each progress line is printed once.
+    current_checks = {}
+    
     while not all_complete and (time.time() - start_time) < max_monitoring_time:
         all_complete = True
-        current_checks = {}
         
         # Check status for all nodes in parallel
         incomplete_nodes = [node for node in nodes_to_monitor 
@@ -3160,6 +3297,7 @@ def display_check_results(nodes_to_monitor, script_manager):
                 
                 # Display error details
                 error_details = status.get("error_details", "No details available")
+                nodes_error[node_name] = error_details
                 print(f"\n{FAIL} Worker script error on node {node_name}:")
                 print("-" * 80)
                 print(error_details)
@@ -3236,6 +3374,34 @@ def display_check_results(nodes_to_monitor, script_manager):
                         nodes_results[node_name] = results
                 except Exception as e:
                     logger.error(f"Error collecting results from {node['name']}: {str(e)}")
+    
+    # A node without results must stay visible in the report; otherwise the
+    # summary reads as if every node passed.
+    for node in nodes_to_monitor:
+        node_name = node["name"]
+        if node_name in nodes_results:
+            continue
+        if node_name in nodes_error:
+            detail = "Validation did not complete on this node: the worker failed before saving results."
+            lines = [line.strip() for line in str(nodes_error[node_name]).splitlines() if line.strip()]
+            output = lines[-1] if lines else ""
+        else:
+            detail = (f"Validation did not complete on this node within "
+                      f"{max_monitoring_time // 60} minutes.")
+            output = ""
+        nodes_results[node_name] = {
+            "node_name": node_name,
+            "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            "checks": {
+                "techsupport": {
+                    "status": "WARNING",
+                    "details": [detail] + ([f"Last worker output: {output}"] if output else []),
+                    "explanation": "The checks that use this node's tech support could not be performed.",
+                    "recommendation": "Review final-results/nd_validation_debug.log, resolve the worker "
+                                      "error, and rerun validation for this node.",
+                }
+            }
+        }
     
     # Calculate monitoring time
     total_time = time.time() - overall_start_time
@@ -5705,6 +5871,7 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
         print(f"Starting validation on node {node_name}...")
         logger.info(f"Executing worker script on node {node_name}")
         if script_manager.execute_worker_script(node, script_path, tech_support_path, operation, stagger_delay):
+            _register_remote_worker(script_manager, node, remove_files=not debug_mode)
             print(f"{PASS} Validation started on {node_name}")
             logger.info(f"Worker script executed on node {node_name}")
             return {
@@ -5794,6 +5961,7 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                     logger.exception(f"Error cleaning up node {node['name']}: {exc}")
                     print(f"{WARNING} Error cleaning up temporary files on {node['name']}: {str(exc)}")
     
+    _forget_remote_workers()
     print("")  # Extra blank line after cleanup section
     
     # Wait for API check to complete
@@ -7504,12 +7672,23 @@ def main():
 
     # Set up Ctrl+C handler for graceful shutdown
     def signal_handler(sig, frame):
-        print("\n\n🛑 Interrupt received (Ctrl+C). Shutting down gracefully...")
-        logger.warning("User interrupt (Ctrl+C) received. Initiating shutdown...")
-        print("Please wait while we clean up active operations...")
+        # After a hang-up the terminal is gone and printing can fail; the
+        # remote workers must be stopped regardless.
+        try:
+            print("\n\n🛑 Interrupt received (Ctrl+C). Shutting down gracefully...")
+            logger.warning("User interrupt (Ctrl+C) received. Initiating shutdown...")
+            print("Please wait while we clean up active operations...")
+        except Exception:
+            pass
+        _stop_remote_workers()
         sys.exit(0)
 
     signal.signal(signal.SIGINT, signal_handler)
+    # A closed terminal or dropped SSH session (SIGHUP) or a kill (SIGTERM) would
+    # otherwise leave the detached node workers and their extraction running.
+    for _signal_name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, _signal_name):
+            signal.signal(getattr(signal, _signal_name), signal_handler)
     logger.info("Signal handler registered for graceful shutdown")
 
     # Check environment dependencies first
