@@ -7,7 +7,7 @@ This is a standalone script that runs on each node to perform validation checks.
 It is loaded and packaged by the main script at runtime.
 
 Author: joelebla@cisco.com
-Version: 1.0.34 (December 9, 2026)
+Version: 1.0.35 (December 9, 2026)
 """
 
 # Future imports for Python 2/3 compatibility
@@ -93,6 +93,7 @@ results = {
         "iso_check": {"status": "PASS", "details": []},  # Multiple ISOs in boot-hook check CSCwn94394
         "lvm_pvs_check": {"status": "PASS", "details": []},
         "thindatalv_check": {"status": "PASS", "details": []},
+        "cdb_secure_volume_check": {"status": "PASS", "details": []},  # CDB secure volume growth CSCwv17039
         "persistent_ip_check": {"status": "PASS", "details": []},  # Persistent IP configuration check
         "atom0_nvme_check": {"status": "PASS", "details": []},  # NVME drive health check for physical nodes
         "atom0_vg_check": {"status": "PASS", "details": []},  # atom0 virtual group space check
@@ -3447,6 +3448,167 @@ def check_thindatalv(tech_file):
     return result["status"] != "FAIL"
 
 
+# ND 4.3.1 and later (CSCwv17039) grow the CockroachDB secure volume to 16 GiB on these
+# deployment profiles; storaged extends it only inside the volume group that holds it.
+CDB_SECURE_LV = "cdb.secure.datadir"
+CDB_SECURE_TARGET_BYTES = 16 * 1024 ** 3
+CDB_EXPANSION_PROFILES = ("physical-standard", "physical-large", "virtual-data")
+_LVM_UNITS = {"B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3, "TIB": 1024 ** 4}
+
+
+def _lvm_records(path, marker):
+    """Yield {field: value} for each record of an lvdisplay/vgdisplay listing."""
+    record = None
+    with open(path, 'r') as stream:
+        for line in stream:
+            if marker in line:
+                if record:
+                    yield record
+                record = {}
+            elif record is not None:
+                # vgdisplay prints "Free  PE / Size" with two spaces inside the field name.
+                parts = re.split(r'\s{2,}', line.strip().replace("Free  PE", "Free PE"), maxsplit=1)
+                if len(parts) == 2:
+                    record[parts[0]] = parts[1]
+    if record:
+        yield record
+
+
+def _lvm_bytes(value):
+    match = re.match(r'^<?\s*([0-9.]+)\s*([KMGT]?i?B)\s*$', value or "", re.IGNORECASE)
+    if not match:
+        return None
+    return float(match.group(1)) * _LVM_UNITS.get(match.group(2).upper(), 0) or None
+
+
+def _deployment_profile(ctx):
+    """Return the ND deployment (storage) profile name, or None when it cannot be resolved."""
+    files = _find_exact("acs-checks/acs_system_config")
+    if files:
+        in_storage = False
+        with open(files[0], 'r') as stream:
+            for line in stream:
+                key, _, value = line.split("#", 1)[0].strip().partition(":")
+                if line[:1].strip():
+                    in_storage = key == "storageProfile"
+                elif in_storage and key == "profileName" and value.strip():
+                    return value.strip().strip("'\"").lower()
+    if not ctx.node_type or not ctx.model:
+        return None
+    files = _find_exact("boot-diag/config/k8cfg.yaml") or _find_exact("conf-diag/k8cfg.yaml")
+    if not files:
+        return None
+    entries = []
+    in_profiles = False
+    with open(files[0], 'r') as stream:
+        for line in stream:
+            text = line.split("#", 1)[0].rstrip()
+            if not text:
+                continue
+            if not in_profiles:
+                in_profiles = text == "deployment-profiles:"
+                continue
+            if not text[:1].isspace() and not text.startswith("-"):
+                break
+            item = text.strip()
+            if item.startswith("- "):
+                entries.append({})
+                item = item[2:]
+            key, _, value = item.partition(":")
+            if entries and key.strip() in ("platform", "model", "name"):
+                entries[-1][key.strip()] = value.strip().strip("'\"")
+    profiles = dict((entry["model"], entry["name"].lower()) for entry in entries
+                    if entry.get("platform") == ctx.node_type and entry.get("model") and entry.get("name"))
+    if ctx.model in profiles:
+        return profiles[ctx.model]
+    # ND resolves an exact model first, then the longest wildcard prefix.
+    matches = [pattern for pattern in profiles if pattern.endswith("*") and ctx.model.startswith(pattern[:-1])]
+    return profiles[max(matches, key=len)] if matches else None
+
+
+def check_cdb_secure_volume(tech_file):
+    """Verify cdb.secure.datadir can grow to 16 GiB in its own volume group (CSCwv17039)."""
+    print_section("CDB Secure Volume Expansion Check (CSCwv17039) on {0}".format(NODE_NAME))
+    update_status("running", "Checking CDB secure volume expansion space", 98)
+    ctx = get_validation_context()
+    result = {"status": "PASS", "details": []}
+    results["checks"]["cdb_secure_volume_check"] = result
+    gib = float(1024 ** 3)
+
+    lv_files = _find_exact("coreos-diag/storage/lvdisplay")
+    vg_files = _find_exact("coreos-diag/storage/vgdisplay")
+    if not lv_files or not vg_files:
+        if ctx.nd_version_tuple and ctx.is_version_applicable(4, 0):
+            result.update(status="WARNING", details=["coreos-diag/storage lvdisplay/vgdisplay not found in techsupport"])
+        else:
+            result["details"] = ["No CDB secure volume on this ND release, check not applicable"]
+        print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+        return True
+
+    vgs = dict((record.get("VG Name"), record) for record in _lvm_records(vg_files[0], "--- Volume group ---"))
+    lvs = list(_lvm_records(lv_files[0], "--- Logical volume ---"))
+    secure = [lv for lv in lvs if lv.get("LV Name") == CDB_SECURE_LV]
+    if not secure:
+        result["details"] = ["No {0} volume on this node, check not applicable".format(CDB_SECURE_LV)]
+        print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+        return True
+
+    vg_name = secure[0].get("VG Name")
+    vg = vgs.get(vg_name) or {}
+    pe_bytes = _lvm_bytes(vg.get("PE Size"))
+    free_match = re.match(r'^(\d+)\s*/', vg.get("Free PE / Size", ""))
+    current_le = secure[0].get("Current LE", "")
+    if not pe_bytes or not free_match or not current_le.isdigit():
+        result.update(status="WARNING", details=["Could not read the size of {0} or free space in VG {1}".format(CDB_SECURE_LV, vg_name)])
+        print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+        return True
+
+    current = int(current_le) * pe_bytes
+    free = int(free_match.group(1)) * pe_bytes
+    if current >= CDB_SECURE_TARGET_BYTES:
+        result["details"] = ["{0} is already {1:.2f} GiB, no expansion needed".format(CDB_SECURE_LV, current / gib)]
+        print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+        return True
+
+    needed = CDB_SECURE_TARGET_BYTES - current
+    needed_extents = int((needed + pe_bytes - 1) // pe_bytes)
+    summary = "{0} is {1:.2f} GiB in VG {2}; growing it to 16 GiB needs {3:.2f} GiB free and {2} has {4:.2f} GiB free".format(
+        CDB_SECURE_LV, current / gib, vg_name, needed / gib, free / gib)
+    if int(free_match.group(1)) >= needed_extents:
+        result["details"] = [summary]
+        print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+        return True
+
+    profile = _deployment_profile(ctx)
+    if profile and profile not in CDB_EXPANSION_PROFILES:
+        result["details"] = ["Deployment profile {0} does not expand {1}, check not applicable".format(profile, CDB_SECURE_LV)]
+        print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+        return True
+
+    others = sorted(((int(lv["Current LE"]) * pe_bytes, lv.get("LV Name")) for lv in lvs
+                     if lv.get("VG Name") == vg_name and lv.get("LV Name") != CDB_SECURE_LV
+                     and lv.get("Current LE", "").isdigit()), reverse=True)[:3]
+    details = ["{0} ({1:.2f} GiB short)".format(summary, (needed - free) / gib)]
+    if others:
+        details.append("Largest volumes in {0}: {1}".format(
+            vg_name, ", ".join("{0} {1:.2f} GiB".format(name, size / gib) for size, name in others)))
+    explanation = ("Upgrading to ND 4.3.1 or later (CSCwv17039) grows the CockroachDB secure volume {0} from 4 GiB "
+                   "to 16 GiB. It can only grow inside VG {1}. Without enough free space, CockroachDB cannot start on "
+                   "this node and the upgrade stops in FailedToActivate (core infra services fail to activate).").format(
+                       CDB_SECURE_LV, vg_name)
+    if profile:
+        result.update(status="FAIL", details=details, explanation=explanation,
+                      recommendation="Do not start the upgrade. Contact Cisco TAC to free space in VG {0} before upgrading.".format(vg_name),
+                      reference="https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv17039")
+    else:
+        details.append("Could not determine the deployment profile; the volume grows on {0}".format(", ".join(CDB_EXPANSION_PROFILES)))
+        result.update(status="WARNING", details=details, explanation=explanation,
+                      recommendation="Contact Cisco TAC to confirm the deployment profile and free space in VG {0} before upgrading.".format(vg_name),
+                      reference="https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv17039")
+    print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
+    return result["status"] != "FAIL"
+
+
 def get_cluster_node_count():
     """
     Get the number of active nodes in the cluster from acs show nodes output.
@@ -6370,6 +6532,13 @@ def main():
                 print("[ERROR] vND App-Large check failed: {0}".format(str(e)))
                 results["checks"]["vnd_app_large_check"]["status"] = "WARNING"
                 results["checks"]["vnd_app_large_check"]["details"] = ["Unable to verify vND App-Large profile"]
+
+            try:
+                check_cdb_secure_volume(dest_path)
+            except Exception as e:
+                print("[ERROR] CDB secure volume check failed: {0}".format(str(e)))
+                results["checks"]["cdb_secure_volume_check"] = {
+                    "status": "WARNING", "details": ["Unable to verify CDB secure volume expansion space: {0}".format(str(e))]}
                 
         except Exception as e:
             print("[ERROR] One or more checks failed to complete: {0}".format(str(e)))

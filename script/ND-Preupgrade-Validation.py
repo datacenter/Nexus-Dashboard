@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.34 (December 9, 2026)
+Version: 1.0.35 (December 9, 2026)
 """
 
 import re
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.34-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.35-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -7074,6 +7074,7 @@ def _aggregate_report_checks(all_results):
         "thindatalv_check",
         "atom0_nvme_check",
         "atom0_vg_check",
+        "cdb_secure_volume_check",
         "vnd_app_large_check"
     ]
     
@@ -7384,6 +7385,7 @@ def generate_report(all_results, version, overall_status, timing_info=None, skip
             display_name = check_info.get("name", {
                 "thindatalv_check": "ThinDataLV Free Space Check",
                 "dcnm_lic_check": "Dcnm Lic Readiness Check",
+                "cdb_secure_volume_check": "CDB Secure Volume Expansion Check",
             }.get(check_name, check_name.replace("_", " ").title()))
             
             # Determine the status indicator for console
