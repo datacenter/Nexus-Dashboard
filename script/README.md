@@ -64,8 +64,9 @@ Note: The cloning instructions differ slightly from the video now that the repo 
 | 22 | ThinDataLV free space check | Verify the ThinDataLV volume has at least 33% free space (less than 67% used). Applies to ND 2.x and 3.x only; ND 4.x does not use ThinDataLV | [CSCww74444](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCww74444) |
 | 23 | atom0 NVME check | Verify no NVME drive hardware failures are present in Physical node setups | |
 | 24 | atom0 vg check | Verify there is more than 50% free space in atom0 virtual group | [CSCwr43515](https://bst.cisco.com/bugsearch/bug/CSCwr43515) |
-| 25 | vND App Large check | Verify vND SE-VIRTUAL-APP is not using Large Profile | [CSCws77374](https://bst.cisco.com/bugsearch/bug/CSCws77374), [Documentation 1](https://www.cisco.com/c/en/us/td/docs/dcn/nd/4x/deployment/cisco-nexus-dashboard-deployment-guide-41x/nd-deploy-upgrade-41x.html#post-upgrade-tasks__section_vbs_1kz_jgc), [Documentation 2](https://www.cisco.com/c/en/us/td/docs/dcn/nd/3x/deployment/cisco-nexus-dashboard-and-services-deployment-guide-321/nd-deploy-esx-32x.html#concept_zkv_y2g_mmb) |
-| 26 | Tenant reserved keyword check | Verify NDO/MSO tenants do not have reserved keyword prefix | [CSCwt87466](https://bst.cisco.com/bugsearch/bug/CSCwt87466) |
+| 25 | CDB secure volume expansion check | Verify the CockroachDB secure volume (cdb.secure.datadir) can grow from 4 GiB to 16 GiB in its own volume group, as upgrades to ND 4.3.1 or later require on physical-standard, physical-large and virtual-data profiles | [CSCwv17039](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv17039) |
+| 26 | vND App Large check | Verify vND SE-VIRTUAL-APP is not using Large Profile | [CSCws77374](https://bst.cisco.com/bugsearch/bug/CSCws77374), [Documentation 1](https://www.cisco.com/c/en/us/td/docs/dcn/nd/4x/deployment/cisco-nexus-dashboard-deployment-guide-41x/nd-deploy-upgrade-41x.html#post-upgrade-tasks__section_vbs_1kz_jgc), [Documentation 2](https://www.cisco.com/c/en/us/td/docs/dcn/nd/3x/deployment/cisco-nexus-dashboard-and-services-deployment-guide-321/nd-deploy-esx-32x.html#concept_zkv_y2g_mmb) |
+| 27 | Tenant reserved keyword check | Verify NDO/MSO tenants do not have reserved keyword prefix | [CSCwt87466](https://bst.cisco.com/bugsearch/bug/CSCwt87466) |
 
 ## Dependencies and Installation
 
