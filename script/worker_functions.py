@@ -96,6 +96,7 @@ results = {
         "persistent_ip_check": {"status": "PASS", "details": []},  # Persistent IP configuration check
         "atom0_nvme_check": {"status": "PASS", "details": []},  # NVME drive health check for physical nodes
         "atom0_vg_check": {"status": "PASS", "details": []},  # atom0 virtual group space check
+        "storage_free_space_check": {"status": "PASS", "details": []},
         "nxos_discovery_service": {"status": "PASS", "details": []},  # NXOS Discovery Service check CSCwm97680
         "backup_failure_check": {"status": "PASS", "details": []},  # Backup job failure check CSCwq57968/CSCwm96512
         "nameserver_duplicate_check": {"status": "PASS", "details": []},  # Duplicate nameserver configuration check
@@ -208,6 +209,7 @@ class ValidationContext:
         self.node_count = None
         self.deployment_mode = None
         self.node_type = None
+        self.storage_profile = None
         self.model = None  # Node model (e.g., 'ND-NODE-G5S', 'SE-VIRTUAL-APP')
         self.cache = None
         self._initialized = False
@@ -220,7 +222,7 @@ class ValidationContext:
         self.cache = get_file_cache()
         self._load_version()
         self._load_deployment_mode()
-        self._load_system_config()  # Loads both node_type and model from acs_system_config
+        self._load_system_config()
         self._initialized = True
     
     def _load_version(self):
@@ -288,29 +290,92 @@ class ValidationContext:
             print("[WARNING] Could not load deployment mode: {0}".format(str(e)))
     
     def _load_system_config(self):
-        """Load node type and model once from acs_system_config"""
-        config_files = self.cache.find_files("acs-checks/acs_system_config")
+        """Load node type, model, and storage profile from techsupport."""
+        config_files = (self.cache.find_files("acs-checks/acs_system_config") or
+                        self.cache.find_files("boot-diag/config/systemconfig.yaml") or
+                        self.cache.find_files("boot-diag/config/syscfg.yaml"))
         if not config_files:
             return
-        
+
+        in_storage_profile = False
         try:
             with open(config_files[0], 'r') as f:
                 for line in f:
-                    # Extract nodeType
-                    if line.strip().startswith("nodeType:"):
-                        self.node_type = line.split(":", 1)[1].strip()
-                        print("[INFO] Loaded node type: {0}".format(self.node_type))
-                    # Extract model
-                    elif line.strip().startswith("model:"):
-                        self.model = line.split(":", 1)[1].strip()
-                        print("[INFO] Loaded model: {0}".format(self.model))
-                    
-                    # Exit early if we have both values
-                    if self.node_type and self.model:
+                    entry = line.split("#", 1)[0].strip()
+                    if not entry:
+                        continue
+                    key, _, value = entry.partition(":")
+                    value = value.strip().strip("'\"")
+                    if not line[0].isspace():
+                        in_storage_profile = key == "storageProfile"
+                        if key == "nodeType":
+                            self.node_type = value
+                            print("[INFO] Loaded node type: {0}".format(self.node_type))
+                        elif key == "model":
+                            self.model = value
+                            print("[INFO] Loaded model: {0}".format(self.model))
+                    elif in_storage_profile and key == "profileName":
+                        self.storage_profile = value.lower()
+
+                    if self.node_type and self.model and self.storage_profile:
                         break
         except Exception as e:
             print("[WARNING] Could not load system config: {0}".format(str(e)))
-    
+
+        if not self.storage_profile:
+            self.storage_profile = self._legacy_storage_profile()
+
+    def _legacy_storage_profile(self):
+        """Resolve the profile using the deployment table shipped with older ND releases."""
+        if not self.node_type or not self.model:
+            return None
+        config_files = self.cache.find_files("boot-diag/config/k8cfg.yaml")
+        if not config_files:
+            return None
+
+        # The platform file is a list of scalar mappings. Read only that section
+        # so the worker can resolve profiles even when PyYAML is unavailable.
+        entries = []
+        in_profiles = False
+        item_indent = None
+        try:
+            with open(config_files[0], 'r') as f:
+                for raw_line in f:
+                    line = raw_line.split("#", 1)[0].rstrip()
+                    if not line:
+                        continue
+                    if not in_profiles:
+                        in_profiles = line == "deployment-profiles:"
+                        continue
+
+                    entry = line.lstrip()
+                    indent = len(line) - len(entry)
+                    if entry.startswith("- ") and (item_indent is None or indent == item_indent):
+                        item_indent = indent
+                        entries.append({})
+                        entry = entry[2:].lstrip()
+                    elif indent == 0:
+                        break
+                    elif not entries or indent != item_indent + 2:
+                        continue
+
+                    key, _, value = entry.partition(":")
+                    if key in ("platform", "model", "name"):
+                        entries[-1][key] = value.strip().strip("'\"")
+        except (IOError, ValueError) as e:
+            print("[WARNING] Could not load ND deployment profiles: {0}".format(e))
+            return None
+
+        profiles = {row["model"]: row["name"].lower() for row in entries
+                    if row.get("platform") == self.node_type and row.get("model") and row.get("name")}
+        if self.model in profiles:
+            return profiles[self.model]
+
+        # Match ND's resolver: an exact model wins, then the longest wildcard prefix.
+        matches = [pattern for pattern in profiles
+                   if pattern.endswith("*") and self.model.startswith(pattern[:-1])]
+        return profiles[max(matches, key=len)] if matches else None
+
     def version_greater_or_equal(self, major, minor, patch=0, suffix=None):
         """
         Compare current version against required version
@@ -4239,6 +4304,137 @@ def check_atom0_vg(tech_file):
     
     return True
 
+# The CDB chart increases the encrypted secure-datadir claim from 4 GiB to
+# 16 GiB on these profiles.
+CDB_EXPANSION_PROFILES = ("physical-standard", "physical-large", "virtual-data")
+# Use the same headroom for the 12 GiB growth on every affected profile.
+CDB_FREE_SPACE_THRESHOLD_GIB = 15
+BYTES_PER_GIB = 1024 ** 3
+
+
+def _lvm_display_records(path, marker, fields):
+    record = None
+    with open(path, 'r') as f:
+        for line in f:
+            if marker in line:
+                if record is not None:
+                    yield record
+                record = {}
+            elif record is not None:
+                parts = re.split(r'\s{2,}', line.strip(), maxsplit=1)
+                if len(parts) == 2 and parts[0] in fields:
+                    record[parts[0]] = parts[1]
+    if record is not None:
+        yield record
+
+
+def _lvm_size_bytes(value):
+    # pvdisplay uses units such as MiB, while pvs uses suffixes such as m or g.
+    match = re.match(r'^\s*<?\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)(?:i?B)?\s*$',
+                     value, re.IGNORECASE)
+    if not match:
+        return None
+    power = " KMGT".index(match.group(2).upper() or " ")
+    return float(match.group(1)) * 1024 ** power
+
+
+def _lvm_pv_free_space(cache):
+    pv_files = cache.find_files("pvdisplay")
+    if pv_files:
+        for record in _lvm_display_records(
+            pv_files[0], "--- Physical volume ---",
+            {"PV Name", "VG Name", "Free PE", "PE Size", "Allocatable"}
+        ):
+            pe_size = _lvm_size_bytes(record.get("PE Size", ""))
+            free_pe = record.get("Free PE", "")
+            allocatable = record.get("Allocatable", "").lower().split()
+            if pe_size and free_pe.isdigit() and allocatable:
+                free_bytes = int(free_pe) * pe_size if allocatable[0] == "yes" else 0
+                yield record.get("PV Name", ""), record.get("VG Name", ""), free_bytes
+        return
+
+    # Older techsupport archives include a pvs table instead of pvdisplay.
+    pv_files = cache.find_files("storage-diag/pvs") or cache.find_files("lvm-pvs")
+    if not pv_files:
+        raise ValueError("LVM physical volume data is missing from techsupport")
+    with open(pv_files[0], 'r') as f:
+        columns = None
+        for line in f:
+            parts = line.split()
+            if {"PV", "VG", "Attr", "PFree"}.issubset(parts):
+                columns = [parts.index(field) for field in ("PV", "VG", "Attr", "PFree")]
+            elif columns and len(parts) > max(columns):
+                device, vg_name, attrs, size = (parts[index] for index in columns)
+                free_bytes = _lvm_size_bytes(size)
+                if device.startswith("/dev/") and free_bytes is not None:
+                    yield device, vg_name, free_bytes if attrs.startswith("a") else 0
+
+
+def _ssd_devices():
+    """Identify the devices that ND reports as SSDs."""
+    disk_output = run_command("acs diag disks")
+    disks = re.findall(
+        r'^\s*\S+\s+\((/dev/[^)]+)\).*?Type=([A-Za-z0-9_-]+)', disk_output or "", re.MULTILINE
+    )
+    if not disks:
+        raise ValueError("Unable to identify SSD devices from acs diag disks")
+    devices = [device for device, disk_type in disks if disk_type.upper() == "SSD"]
+    if not devices:
+        raise ValueError("No SSD device was reported by acs diag disks")
+    return devices
+
+
+def _disk_vg_free_space(cache, devices):
+    """Return free LVM capacity by VG on the selected disks."""
+    pv_name_pattern = re.compile(
+        r'^(?:' + '|'.join(re.escape(device) for device in devices) + r')(?:p?\d+)?$'
+    )
+    free_by_vg = {}
+    for pv_name, vg_name, free_bytes in _lvm_pv_free_space(cache):
+        if vg_name and pv_name_pattern.match(pv_name):
+            free_by_vg[vg_name] = free_by_vg.get(vg_name, 0) + free_bytes
+    if not free_by_vg:
+        raise ValueError("No LVM physical volume on {0} could be verified in techsupport".format(", ".join(devices)))
+    return free_by_vg
+
+
+@robust_check("storage_free_space_check")
+def check_storage_free_space():
+    """Check free space on profiles affected by the CDB data volume expansion."""
+    check_name = "storage_free_space_check"
+    print_section("Checking Storage Free Space on {0}".format(NODE_NAME))
+    update_status("running", "Checking storage free space", 98)
+
+    ctx = get_validation_context()
+    profile = ctx.storage_profile
+    if not profile:
+        return CheckResult.set_warning(
+            check_name, "Unable to determine the storage profile from techsupport system config or k8cfg.yaml"
+        )
+    if profile not in CDB_EXPANSION_PROFILES:
+        return CheckResult.set_pass(
+            check_name, "CDB storage free space check is not applicable to profile {0}".format(profile)
+        )
+
+    is_virtual = profile == "virtual-data"
+    try:
+        devices = ["/dev/sdb"] if is_virtual else _ssd_devices()
+        free_by_vg = _disk_vg_free_space(ctx.cache, devices)
+    except (IOError, ValueError) as e:
+        return CheckResult.set_warning(check_name, "Unable to verify storage free space: {0}".format(e))
+
+    vg_name, free_bytes = max(free_by_vg.items(), key=lambda item: item[1])
+    vg_label = "VG {0} on virtual data disk /dev/sdb" if is_virtual else "SSD-backed VG {0}"
+    detail = "Profile {0}: {1} has {2:.3f} GiB free. The pre-upgrade threshold is more than {3} GiB.".format(
+        profile, vg_label.format(vg_name), free_bytes / BYTES_PER_GIB, CDB_FREE_SPACE_THRESHOLD_GIB
+    )
+    if free_bytes <= CDB_FREE_SPACE_THRESHOLD_GIB * BYTES_PER_GIB:
+        return CheckResult.set_fail(
+            check_name, detail,
+            recommendation="Free space on the reported volume group or contact Cisco TAC before upgrading."
+        )
+    return CheckResult.set_pass(check_name, detail)
+
 @robust_check("vnd_app_large_check")
 def check_vnd_app_large(tech_file):
     """
@@ -4965,6 +5161,8 @@ def extract_techsupport(node_dir, tech_file):
             update_status("error", "Tech support file not found for extraction", 50)
             return
 
+        # The local worker can receive a relative archive path, but tar runs from node_dir.
+        tech_file = os.path.abspath(tech_file)
         tech_size = os.path.getsize(tech_file)
         reserve = _extraction_reserve_bytes(node_dir)
         print("Tech support file size: {0}; {1} free in {2}; extraction stops below {3} free".format(
@@ -6362,6 +6560,12 @@ def main():
                 results["checks"]["atom0_vg_check"]["status"] = "WARNING"
                 results["checks"]["atom0_vg_check"]["details"] = ["Unable to verify if atom0 vg has >50G free space"]
                 
+            try:
+                check_storage_free_space()
+            except Exception as e:
+                print("[ERROR] Storage free space check failed: {0}".format(str(e)))
+                CheckResult.set_warning("storage_free_space_check", "Unable to verify storage free space")
+
             try:
                 check_vnd_app_large(dest_path)
             except Exception as e:

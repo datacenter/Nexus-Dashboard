@@ -4112,9 +4112,10 @@ def _collect_live_node_data(node, node_manager):
     Covers:
       - acs version / acs show nodes  (version, node-status, subnet checks)
       - df -h                          (disk-space live fallback)
+      - acs diag disks                 (identifies SSDs for the storage capacity checks)
       - ping -c 3 <ip>                 (ping reachability: every other node's data + mgmt IP)
     """
-    live_commands = ["acs version", "acs show nodes", "df -h", "acs health"]
+    live_commands = ["acs version", "acs show nodes", "df -h", "acs health", "acs diag disks"]
     data = {}
 
     # Build ping commands for every peer IP so check_ping_reachability fires from the right host
@@ -7058,6 +7059,7 @@ def _aggregate_report_checks(all_results):
         "persistent_ip_check",
         "disk_space",
         "storage_device_check",  # Storage check - cluster-level (after disk_space)
+        "storage_free_space_check",
         "pod_status", 
         "dcnm_lic_check",
         "system_health",
