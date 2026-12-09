@@ -7,7 +7,7 @@ This is a standalone script that runs on each node to perform validation checks.
 It is loaded and packaged by the main script at runtime.
 
 Author: joelebla@cisco.com
-Version: 1.0.33 (December 9, 2026)
+Version: 1.0.34 (December 9, 2026)
 """
 
 # Future imports for Python 2/3 compatibility
@@ -4792,7 +4792,7 @@ def extract_techsupport_direct(tech_file, node_dir):
     """Legacy wrapper - redirects to optimized version"""
     return extract_techsupport_optimized(tech_file, node_dir)
 
-# Extraction space guard. Field RCA (SRs 699917956, 700778513): a 2.9 GB tech
+# Extraction space guard. Field RCA: a 2.9 GB tech
 # support held a logs.tgz that expands to more than 600 GB, so extracting it
 # filled the node's 16 GB /tmp tmpfs. CRI-O 1.18 then leaked an empty
 # /tmp/exec-process-* file on every exec probe, and the node needed manual cleanup.
@@ -4965,6 +4965,8 @@ def extract_techsupport(node_dir, tech_file):
             update_status("error", "Tech support file not found for extraction", 50)
             return
 
+        # tar runs with cwd=node_dir; local mode (ND 4.1.x) passes the archive relative to the worker's cwd.
+        tech_file = os.path.abspath(tech_file)
         tech_size = os.path.getsize(tech_file)
         reserve = _extraction_reserve_bytes(node_dir)
         print("Tech support file size: {0}; {1} free in {2}; extraction stops below {3} free".format(
