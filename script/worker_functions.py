@@ -7,7 +7,7 @@ This is a standalone script that runs on each node to perform validation checks.
 It is loaded and packaged by the main script at runtime.
 
 Author: joelebla@cisco.com
-Version: 1.0.35 (December 9, 2026)
+Version: 1.0.36 (December 9, 2026)
 """
 
 # Future imports for Python 2/3 compatibility

@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.35 (December 9, 2026)
+Version: 1.0.36 (December 9, 2026)
 """
 
 import re
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.35-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.36-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -4734,6 +4734,11 @@ def _run_api_checks(node_manager, version, password, domain="DefaultAuth", api_u
                     "nxapi_cert_verify_state", conn_details,
                     explanation=conn_explanation, recommendation=NXAPI_CERT_VERIFY_MANUAL_STEPS
                 )
+            # l4l7_service_function_duplicates: any NDFC release
+            api_check_results["l4l7_service_function_duplicates"] = APICheckResult.set_warning(
+                "l4l7_service_function_duplicates", conn_details,
+                explanation=conn_explanation, recommendation=L4L7_DUPLICATE_MANUAL_STEPS
+            )
             # reserved_tenant_names: only 3.2.x or 4.1.x
             mode_shortcut = _reserved_tenant_mode_shortcut(version, running_deployment_mode)
             if mode_shortcut is not None:
@@ -4768,6 +4773,11 @@ def _run_api_checks(node_manager, version, password, domain="DefaultAuth", api_u
         result = check_nxapi_cert_verify_state(api_client, version)
         api_check_results["nxapi_cert_verify_state"] = result
         logger.info(f"[API] nxapi_cert_verify_state: {result['status']}")
+
+        logger.info(f"[API] Running l4l7_service_function_duplicates check (ND version {version})")
+        result = check_l4l7_service_function_duplicates(api_client, version)
+        api_check_results["l4l7_service_function_duplicates"] = result
+        logger.info(f"[API] l4l7_service_function_duplicates: {result['status']}")
 
         logger.info(f"[API] Running reserved_tenant_names check (ND version {version})")
         result = check_reserved_tenant_names(
@@ -5722,6 +5732,11 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                         "nxapi_cert_verify_state", conn_details,
                         explanation=conn_explanation, recommendation=NXAPI_CERT_VERIFY_MANUAL_STEPS
                     )
+                # l4l7_service_function_duplicates: any NDFC release
+                api_check_results["l4l7_service_function_duplicates"] = APICheckResult.set_warning(
+                    "l4l7_service_function_duplicates", conn_details,
+                    explanation=conn_explanation, recommendation=L4L7_DUPLICATE_MANUAL_STEPS
+                )
                 # reserved_tenant_names: only 3.2.x or 4.1.x
                 mode_shortcut = _reserved_tenant_mode_shortcut(version, running_deployment_mode)
                 if mode_shortcut is not None:
@@ -5767,6 +5782,16 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                 logger.warning(f"[API] API check WARNING (nxapi_cert_verify_state): {result['details']}")
             else:
                 logger.info(f"[API] API check PASSED (nxapi_cert_verify_state): {result['details']}")
+
+            logger.info(f"[API] Starting API check for L4-L7 service function duplicates with ND version {version}")
+            result = check_l4l7_service_function_duplicates(api_client, version)
+            api_check_results["l4l7_service_function_duplicates"] = result
+            if result["status"] == "FAIL":
+                logger.info(f"[API] API check FAILED (l4l7_service_function_duplicates): {result['details']}")
+            elif result["status"] == "WARNING":
+                logger.warning(f"[API] API check WARNING (l4l7_service_function_duplicates): {result['details']}")
+            else:
+                logger.info(f"[API] API check PASSED (l4l7_service_function_duplicates): {result['details']}")
 
             logger.info(f"[API] Starting API check for reserved tenant names with ND version {version}")
             result = check_reserved_tenant_names(
@@ -6707,6 +6732,236 @@ def check_nxapi_cert_verify_state(api_client, version):
         )
 
 
+NDFC_FABRICS_PATH = "/appcenter/cisco/ndfc/api/v1/lan-fabric/rest/control/fabrics"
+NDFC_MSD_ASSOCIATIONS_PATH = "/appcenter/cisco/ndfc/api/v1/lan-fabric/rest/control/fabrics/msd/fabric-associations"
+NDFC_FABRIC_NETWORKS_PATH = "/appcenter/cisco/ndfc/api/v1/lan-fabric/rest/top-down/fabrics/{0}/networks"
+NDFC_L4L7_SERVICE_FUNCTIONS_PATH = "/appcenter/cisco/ndfc/api/v1/l4l7-service/fabrics/{0}/service-functions"
+L4L7_DUPLICATE_REFERENCE = "https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwu17530"
+L4L7_DUPLICATE_MANUAL_STEPS = (
+    "For each VXLAN fabric, list the L4-L7 service functions and verify that no functionName appears "
+    "more than once in the fabric or across the member fabrics of one MSD, and that every service "
+    "network of a service function is in the service function's VRF:\n"
+    "  GET /appcenter/cisco/ndfc/api/v1/l4l7-service/fabrics/<fabric>/service-functions"
+)
+
+
+def check_l4l7_service_function_duplicates(api_client, version=None):
+    """
+    API-based check for corrupted NDFC L4-L7 service functions (CSCwu17530).
+
+    Route peerings whose names collide after truncation (created on ND 3.0.x) are
+    merged into one service function when NDFC migrates to the 12.2.2+ model, and
+    the corruption is carried across later upgrades. Lists each fabric's service
+    functions and fails on any of:
+      A. the same functionName more than once within one fabric;
+      B. the same functionName in two member fabrics of one MSD (12.3.1+ scope);
+      C. a service function with service networks outside its own VRF(s), which
+         NDFC rejects on create/update, so only merged peerings produce it.
+    A 404 means NDFC or the L4-L7 service is absent; a 400 means the fabric type
+    has no L4-L7 support.
+    """
+    from urllib.parse import quote
+
+    logger = logging.getLogger(__name__)
+    check_name = "l4l7_service_function_duplicates"
+
+    def _http_code(err):
+        return getattr(err, 'code', None)
+
+    def _get(path):
+        # The ND gateway intermittently answers 500 "problem proxying the request"
+        # (about 30% of calls on one lab), so retry 5xx with backoff.
+        for delay in (1, 2, 4, None):
+            try:
+                return api_client.get(path, suppress_error_log=True, timeout=120)
+            except Exception as err:
+                code = _http_code(err)
+                if delay is None or not (isinstance(code, int) and code >= 500):
+                    raise
+                time.sleep(delay)
+
+    try:
+        if not api_client.is_authenticated():
+            return APICheckResult.set_warning(
+                check_name,
+                "API client not authenticated",
+                explanation="Could not authenticate to ND management interface",
+                recommendation=L4L7_DUPLICATE_MANUAL_STEPS
+            )
+
+        try:
+            fabrics = _get(NDFC_FABRICS_PATH)
+        except Exception as fetch_err:
+            if _http_code(fetch_err) == 404:
+                return APICheckResult.set_pass(
+                    check_name,
+                    "NDFC feature is not enabled on this cluster (HTTP 404) - check not applicable"
+                )
+            raise
+
+        if not isinstance(fabrics, list):
+            return APICheckResult.set_warning(
+                check_name,
+                "Unexpected NDFC fabric list response format (expected JSON list)",
+                explanation="The NDFC fabric list could not be read, so L4-L7 service functions were not checked",
+                recommendation=L4L7_DUPLICATE_MANUAL_STEPS
+            )
+
+        fabric_names = []
+        for fabric in fabrics:
+            if isinstance(fabric, dict):
+                name = fabric.get("fabricName") or (fabric.get("nvPairs") or {}).get("FABRIC_NAME")
+                if name and name not in fabric_names:
+                    fabric_names.append(name)
+        if not fabric_names:
+            return APICheckResult.set_pass(check_name, "No NDFC fabrics found - check not applicable")
+
+        findings = []
+        unchecked = []
+        owned = {}  # fabric -> list of service functions owned by that fabric
+        for fabric_name in fabric_names:
+            path = NDFC_L4L7_SERVICE_FUNCTIONS_PATH.format(quote(fabric_name, safe=''))
+            try:
+                functions = _get(path)
+            except Exception as fetch_err:
+                code = _http_code(fetch_err)
+                if code == 400:
+                    logger.debug(f"[API] L4-L7 service functions not supported for fabric {fabric_name} (HTTP 400)")
+                    continue
+                if code == 404:
+                    return APICheckResult.set_pass(
+                        check_name,
+                        "NDFC L4-L7 service API is not available on this release (HTTP 404) - check not applicable"
+                    )
+                unchecked.append(f"{fabric_name} ({fetch_err})")
+                continue
+            if not isinstance(functions, list):
+                unchecked.append(f"{fabric_name} (unexpected response format)")
+                continue
+            # An MSD listing (12.3.1+) also returns its members' functions; each
+            # function is counted only in the listing of the fabric that owns it.
+            owned[fabric_name] = [
+                item for item in functions
+                if isinstance(item, dict) and item.get("functionName")
+                and item.get("fabricName", fabric_name) in (None, fabric_name)
+            ]
+
+        # A: duplicate names within one fabric
+        for fabric_name, functions in owned.items():
+            counts = {}
+            for item in functions:
+                counts[item["functionName"]] = counts.get(item["functionName"], 0) + 1
+            for function_name, count in sorted(counts.items()):
+                if count > 1:
+                    findings.append(
+                        f"Fabric {fabric_name}: service function '{function_name}' is listed {count} times"
+                    )
+
+        # B: the same name in two member fabrics of one MSD
+        if len([f for f in owned if owned[f]]) > 1:
+            parents = {}
+            try:
+                associations = _get(NDFC_MSD_ASSOCIATIONS_PATH)
+                for entry in associations if isinstance(associations, list) else []:
+                    if isinstance(entry, dict) and entry.get("fabricParent"):
+                        parents[entry.get("fabricName")] = entry["fabricParent"]
+            except Exception as fetch_err:
+                unchecked.append(f"MSD membership ({fetch_err})")
+            members = {}
+            for fabric_name in owned:
+                if fabric_name in parents:
+                    members.setdefault(parents[fabric_name], []).append(fabric_name)
+            for msd_name, member_fabrics in sorted(members.items()):
+                seen = {}
+                for fabric_name in member_fabrics:
+                    for function_name in {item["functionName"] for item in owned[fabric_name]}:
+                        seen.setdefault(function_name, []).append(fabric_name)
+                for function_name, where in sorted(seen.items()):
+                    if len(where) > 1:
+                        findings.append(
+                            f"MSD {msd_name}: service function '{function_name}' exists in member fabrics "
+                            f"{', '.join(sorted(where))}"
+                        )
+
+        # C: service networks outside the service function's VRF(s)
+        for fabric_name, functions in owned.items():
+            if not functions:
+                continue
+            try:
+                networks = _get(NDFC_FABRIC_NETWORKS_PATH.format(quote(fabric_name, safe='')))
+            except Exception as fetch_err:
+                unchecked.append(f"{fabric_name} networks ({fetch_err})")
+                continue
+            network_vrf = {
+                n.get("networkName"): n.get("vrf") for n in networks if isinstance(n, dict)
+            } if isinstance(networks, list) else {}
+            for item in functions:
+                allowed = {item.get("vrfName"), item.get("vrf2Name") or item.get("vrfName")}
+                foreign = set()
+                peerings = set()
+                for cluster in item.get("clusterConnectivities") or []:
+                    for arm in (cluster or {}).get("arms") or []:
+                        vrf = network_vrf.get((arm or {}).get("serviceNetworkName"))
+                        if vrf and vrf not in allowed:
+                            foreign.add(vrf)
+                            peerings.add(arm.get("serviceNetworkName"))
+                if foreign:
+                    clusters = len(item.get("clusterConnectivities") or [])
+                    findings.append(
+                        f"Fabric {fabric_name}: service function '{item['functionName']}' (VRF {item.get('vrfName')}) "
+                        f"has {clusters} service node connections, including service networks from "
+                        f"{len(foreign)} other VRF(s) ({', '.join(sorted(foreign))})"
+                    )
+
+        if findings:
+            details = findings + [f"Not checked: {entry}" for entry in unchecked]
+            result = APICheckResult.set_fail(
+                check_name,
+                details[0],
+                explanation=(
+                    "NDFC has corrupted L4-L7 service functions. Route peerings whose names collided "
+                    "(created on ND 3.0.x, CSCwu17530) were merged or duplicated when NDFC moved to the "
+                    "service function model, and the corruption is carried across upgrades. Service "
+                    "insertion and routes for the affected peerings are dropped or misconfigured."
+                ),
+                recommendation=(
+                    "Do not upgrade. Contact Cisco TAC referencing CSCwu17530 to correct the listed "
+                    "L4-L7 service functions before upgrading."
+                ),
+                reference=L4L7_DUPLICATE_REFERENCE
+            )
+            result["details"] = details
+            return result
+        if unchecked:
+            result = APICheckResult.set_warning(
+                check_name,
+                f"Not checked: {unchecked[0]}",
+                explanation="Some NDFC L4-L7 data could not be read",
+                recommendation=L4L7_DUPLICATE_MANUAL_STEPS
+            )
+            result["details"] = [f"Not checked: {entry}" for entry in unchecked]
+            return result
+        if not owned:
+            return APICheckResult.set_pass(
+                check_name, "No NDFC fabric supports L4-L7 services - check not applicable"
+            )
+        total = sum(len(functions) for functions in owned.values())
+        return APICheckResult.set_pass(
+            check_name,
+            f"No duplicate or merged L4-L7 service functions found ({total} service function(s) in "
+            f"{len(owned)} fabric(s))"
+        )
+
+    except Exception as e:
+        logger.debug(f"[API] Error during L4-L7 service function check: {str(e)}", exc_info=True)
+        return APICheckResult.set_warning(
+            check_name,
+            f"Error during API check: {str(e)}",
+            explanation="Could not complete L4-L7 service function validation",
+            recommendation=L4L7_DUPLICATE_MANUAL_STEPS
+        )
+
+
 # Reserved keyword prefixes that can block tenant uplift during upgrade (CSCwt87466)
 RESERVED_TENANT_PREFIXES = ("default", "all", "none", "null", "mgmt")
 
@@ -7063,6 +7318,7 @@ def _aggregate_report_checks(all_results):
         "system_health",
         "telemetry_inband_epg_check",  # API check - cluster-level (after system_health)
         "nxapi_cert_verify_state_check",  # API check - cluster-level (after telemetry)
+        "l4l7_service_function_duplicates_check",  # API check - cluster-level (NDFC, CSCwu17530)
         "nxos_discovery_service",
         "backup_failure_check",
         "nameserver_duplicate_check",
@@ -7384,8 +7640,9 @@ def generate_report(all_results, version, overall_status, timing_info=None, skip
             # Format check name for display
             display_name = check_info.get("name", {
                 "thindatalv_check": "ThinDataLV Free Space Check",
-                "dcnm_lic_check": "Dcnm Lic Readiness Check",
                 "cdb_secure_volume_check": "CDB Secure Volume Expansion Check",
+                "dcnm_lic_check": "Dcnm Lic Readiness Check",
+                "l4l7_service_function_duplicates_check": "L4-L7 Service Function Duplicates Check",
             }.get(check_name, check_name.replace("_", " ").title()))
             
             # Determine the status indicator for console
