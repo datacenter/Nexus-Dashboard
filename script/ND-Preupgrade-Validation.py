@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.32 (December 8, 2026)
+Version: 1.0.33 (December 9, 2026)
 """
 
 import re
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.32-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.33-ndo-addon.1"
 _NDO_ADDON = None
 
 

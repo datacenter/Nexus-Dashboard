@@ -7,7 +7,7 @@ This is a standalone script that runs on each node to perform validation checks.
 It is loaded and packaged by the main script at runtime.
 
 Author: joelebla@cisco.com
-Version: 1.0.32 (December 8, 2026)
+Version: 1.0.33 (December 9, 2026)
 """
 
 # Future imports for Python 2/3 compatibility
@@ -1264,35 +1264,6 @@ def check_node_status():
     if version:
         results["version"] = version
     
-    # Get local node info — prefer IPv4, skip link-local IPv6 (fe80::), fall back to global IPv6
-    cmd = "hostname -I"
-    raw_ips = run_command(cmd).strip()
-    mgmt_ip = ""
-    if raw_ips:
-        for _candidate in raw_ips.split():
-            _candidate = _candidate.strip()
-            if not _candidate:
-                continue
-            # Skip IPv6 link-local addresses (fe80::)
-            if _candidate.lower().startswith("fe80"):
-                continue
-            # Prefer first IPv4 address
-            if "." in _candidate and ":" not in _candidate:
-                mgmt_ip = _candidate
-                break
-            # Accept first global IPv6 as fallback
-            if ":" in _candidate and not mgmt_ip:
-                mgmt_ip = _candidate
-        # If only link-local was found, fall back to the raw first token
-        if not mgmt_ip and raw_ips:
-            mgmt_ip = raw_ips.split()[0]
-    
-    if mgmt_ip:
-        print("Management IP: {0}".format(mgmt_ip))
-    else:
-        print("[WARNING] Could not determine local IP address")
-        results["checks"]["node_status"]["status"] = "WARNING"
-        results["checks"]["node_status"]["details"].append("Could not determine IP address")
     
     # Check node status in the cluster for ALL nodes
     cmd = "acs show nodes"
@@ -1411,8 +1382,8 @@ def check_node_status():
                 results["checks"]["node_status"]["details"].append("Node not Active: {0}".format(node))
         else:
             print("[PASS] All nodes in the cluster are in Active state")
-            # Always set this detail when all nodes are active, regardless of previous details
-            results["checks"]["node_status"]["details"] = ["All nodes in the cluster are in Active state"]
+            # Keep earlier findings (e.g. the current node not Active) next to this summary.
+            results["checks"]["node_status"]["details"].append("All nodes in the cluster are in Active state")
         
         if not found_current_node:
             print("[WARNING] Could not find this node in cluster information")
