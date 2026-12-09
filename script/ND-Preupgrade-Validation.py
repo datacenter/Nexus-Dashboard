@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.36 (December 9, 2026)
+Version: 1.0.37 (December 9, 2026)
 """
 
 import re
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.36-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.37-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -6736,6 +6736,8 @@ NDFC_FABRICS_PATH = "/appcenter/cisco/ndfc/api/v1/lan-fabric/rest/control/fabric
 NDFC_MSD_ASSOCIATIONS_PATH = "/appcenter/cisco/ndfc/api/v1/lan-fabric/rest/control/fabrics/msd/fabric-associations"
 NDFC_FABRIC_NETWORKS_PATH = "/appcenter/cisco/ndfc/api/v1/lan-fabric/rest/top-down/fabrics/{0}/networks"
 NDFC_L4L7_SERVICE_FUNCTIONS_PATH = "/appcenter/cisco/ndfc/api/v1/l4l7-service/fabrics/{0}/service-functions"
+NDFC_ELASTIC_SERVICE_NODES_PATH = "/appcenter/cisco/ndfc/api/v1/elastic-service/service-nodes"
+NDFC_ELASTIC_PEERINGS_PATH = "/appcenter/cisco/ndfc/api/v1/elastic-service/fabrics/{0}/service-nodes/{1}/peerings?exclude-detail=true"
 L4L7_DUPLICATE_REFERENCE = "https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwu17530"
 L4L7_DUPLICATE_MANUAL_STEPS = (
     "For each VXLAN fabric, list the L4-L7 service functions and verify that no functionName appears "
@@ -6743,6 +6745,88 @@ L4L7_DUPLICATE_MANUAL_STEPS = (
     "network of a service function is in the service function's VRF:\n"
     "  GET /appcenter/cisco/ndfc/api/v1/l4l7-service/fabrics/<fabric>/service-functions"
 )
+
+
+def _l4l7_route_peering_collisions(get, quote, check_name):
+    """Predict CSCwu17530 on NDFC 12.1.x/12.2.1 (ND 3.0/3.1), before the service function migration.
+
+    The 3.2.2 migration names each service function after its route peering:
+    the first 31 characters of the peering name, or, when the same peering name
+    exists more than once, the first 31 characters of
+    "<first 25 characters of the name>_<service node name>". Peerings that map
+    to the same service function name collide, and all but one are dropped.
+    """
+    try:
+        nodes = get(NDFC_ELASTIC_SERVICE_NODES_PATH)
+    except Exception as fetch_err:
+        if getattr(fetch_err, 'code', None) in (400, 404):
+            return APICheckResult.set_pass(
+                check_name,
+                "NDFC L4-L7 service API is not available on this release - check not applicable"
+            )
+        raise
+    if not isinstance(nodes, list):
+        return APICheckResult.set_warning(
+            check_name, "Unexpected NDFC service node list response format (expected JSON list)",
+            explanation="Route peerings could not be read", recommendation=L4L7_DUPLICATE_MANUAL_STEPS)
+
+    peerings = []
+    unchecked = []
+    for node in nodes:
+        if not isinstance(node, dict) or not node.get("name") or not node.get("fabricName"):
+            continue
+        path = NDFC_ELASTIC_PEERINGS_PATH.format(quote(node["fabricName"], safe=''), quote(node["name"], safe=''))
+        try:
+            listed = get(path)
+        except Exception as fetch_err:
+            unchecked.append(f"service node {node['name']} ({fetch_err})")
+            continue
+        for peering in listed if isinstance(listed, list) else []:
+            if isinstance(peering, dict) and peering.get("peeringName"):
+                peerings.append((peering["peeringName"], peering.get("serviceNodeName") or node["name"]))
+
+    name_counts = {}
+    for name, _ in peerings:
+        name_counts[name] = name_counts.get(name, 0) + 1
+    groups = {}
+    for name, node_name in peerings:
+        if name_counts[name] > 1:
+            function_name = f"{name[:25]}_{node_name}"[:31]
+        else:
+            function_name = name[:31]
+        groups.setdefault(function_name, []).append(f"{name} (service node {node_name})")
+    findings = [
+        f"Route peerings {', '.join(sorted(members))} all map to service function name '{function_name}'"
+        for function_name, members in sorted(groups.items()) if len(members) > 1
+    ]
+
+    if findings:
+        result = APICheckResult.set_fail(
+            check_name,
+            findings[0],
+            explanation=(
+                "Upgrading to ND 3.2.2 or later converts each L4-L7 route peering into a service function named "
+                "after the first 31 characters of the peering name (CSCwu17530). The listed route peerings map "
+                "to the same name, so all but one are dropped or merged and lose service insertion and routes."
+            ),
+            recommendation=(
+                "Do not upgrade. Contact Cisco TAC referencing CSCwu17530 to resolve the colliding route "
+                "peerings before upgrading."
+            ),
+            reference=L4L7_DUPLICATE_REFERENCE
+        )
+        result["details"] = findings + [f"Not checked: {entry}" for entry in unchecked]
+        return result
+    if unchecked:
+        result = APICheckResult.set_warning(
+            check_name, f"Not checked: {unchecked[0]}",
+            explanation="Some NDFC route peerings could not be read", recommendation=L4L7_DUPLICATE_MANUAL_STEPS)
+        result["details"] = [f"Not checked: {entry}" for entry in unchecked]
+        return result
+    return APICheckResult.set_pass(
+        check_name,
+        f"No colliding L4-L7 route peering names found ({len(peerings)} route peering(s))"
+    )
 
 
 def check_l4l7_service_function_duplicates(api_client, version=None):
@@ -6757,6 +6841,8 @@ def check_l4l7_service_function_duplicates(api_client, version=None):
       B. the same functionName in two member fabrics of one MSD (12.3.1+ scope);
       C. a service function with service networks outside its own VRF(s), which
          NDFC rejects on create/update, so only merged peerings produce it.
+    On NDFC 12.1.x/12.2.1 (no service function API), route peerings whose names
+    would collide in the migration are reported instead.
     A 404 means NDFC or the L4-L7 service is absent; a 400 means the fabric type
     has no L4-L7 support.
     """
@@ -6829,10 +6915,8 @@ def check_l4l7_service_function_duplicates(api_client, version=None):
                     logger.debug(f"[API] L4-L7 service functions not supported for fabric {fabric_name} (HTTP 400)")
                     continue
                 if code == 404:
-                    return APICheckResult.set_pass(
-                        check_name,
-                        "NDFC L4-L7 service API is not available on this release (HTTP 404) - check not applicable"
-                    )
+                    # NDFC 12.1.x/12.2.1 (ND 3.0/3.1): no service functions yet; check the route peerings.
+                    return _l4l7_route_peering_collisions(_get, quote, check_name)
                 unchecked.append(f"{fabric_name} ({fetch_err})")
                 continue
             if not isinstance(functions, list):

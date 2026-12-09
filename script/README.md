@@ -53,7 +53,7 @@ Note: The cloning instructions differ slightly from the video now that the repo 
 | 11 | System health | Verify all nodes are healthy using 'acs health' command | |
 | 12 | Telemetry inband EPG check | Verify ACI NDI sites have inband EPG populated | [CSCws23607](https://bst.cisco.com/bugsearch/bug/CSCws23607) |
 | 13 | Nxapi Cert Verify State check | Verify Nxapi Cert is disabled | |
-| 14 | L4-L7 service function duplicates | Verify NDFC L4-L7 service functions are not duplicated within a fabric or across MSD member fabrics, and none merges route peerings from other VRFs (API check) | [CSCwu17530](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwu17530) |
+| 14 | L4-L7 service function duplicates | Verify NDFC L4-L7 service functions are not duplicated within a fabric or across MSD member fabrics, and none merges route peerings from other VRFs; on ND 3.0/3.1, verify no route peering names collide when migrated to service functions (API check) | [CSCwu17530](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwu17530) |
 | 15 | NXOS Discovery Service | Verify cisco-ndfc k8 App is not stuck in Disabling | [CSCwm97680](https://bst.cisco.com/bugsearch/bug/CSCwm97680) |
 | 16 | Backup failure check | Verify latest backup is not in Failed or InProgress state | [CSCwq57968](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwq57968), [CSCwm96512](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwm96512) |
 | 17 | Nameserver duplicate check | Verify no duplicate nameservers exist in acs_system_config | |
