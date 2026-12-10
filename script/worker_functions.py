@@ -7,7 +7,7 @@ This is a standalone script that runs on each node to perform validation checks.
 It is loaded and packaged by the main script at runtime.
 
 Author: joelebla@cisco.com
-Version: 1.0.38 (December 10, 2026)
+Version: 1.0.39 (December 10, 2026)
 """
 
 # Future imports for Python 2/3 compatibility
@@ -28,6 +28,7 @@ import signal
 import atexit
 import shutil
 import errno
+import binascii
 import stat
 import tarfile
 import gzip
@@ -41,18 +42,10 @@ except ImportError:
     # Python 2 compatibility
     from pipes import quote as shell_quote
 
-# Handle Python 2/3 differences for ipaddress module
 try:
-    # Python 3
     import ipaddress
 except ImportError:
-    # Python 2
-    try:
-        import ipaddr as ipaddress
-    except ImportError:
-        sys.stderr.write("Error: Neither 'ipaddress' (Python 3) nor 'ipaddr' (Python 2) module found.\n")
-        sys.stderr.write("Please install with: pip install ipaddr\n")
-        sys.exit(1)
+    ipaddress = None
 
 # Optimization imports
 import contextlib
@@ -210,6 +203,7 @@ class ValidationContext:
         self.deployment_mode = None
         self.node_type = None
         self.model = None  # Node model (e.g., 'ND-NODE-G5S', 'SE-VIRTUAL-APP')
+        self.nd21_nodes = None
         self.cache = None
         self._initialized = False
     
@@ -227,51 +221,53 @@ class ValidationContext:
     def _load_version(self):
         """Load and parse ND version once"""
         version_files = self.cache.find_files("acs-checks/acs_version")
-        if not version_files:
-            return
-        
         try:
-            with open(version_files[0], 'r') as f:
-                version_line = f.read().strip()
-                if "Nexus Dashboard" in version_line:
-                    self.nd_version = version_line.split("Nexus Dashboard")[1].strip()
-                else:
-                    self.nd_version = version_line
-                
-                # Parse version tuple for comparisons (e.g., "3.2.1g" -> (3, 2, 1) + suffix 'g')
-                import re
-                # Match version pattern: digits.digits.digits + optional letters
-                match = re.match(r'^(\d+\.\d+\.\d+)([a-zA-Z]+)?$', self.nd_version)
-                if match:
-                    version_clean = match.group(1)
-                    self.nd_version_suffix = match.group(2)  # e.g., 'g', 'j', or None
-                    parts = version_clean.split('.')
+            if version_files:
+                with open(version_files[0], 'r') as f:
+                    version_line = f.read().strip()
+                self.nd_version = version_line.split("Nexus Dashboard")[1].strip() if "Nexus Dashboard" in version_line else version_line
+            else:
+                self.nd_version = _read_nd21_version()
+                if not self.nd_version:
+                    return
+
+            # Parse version tuple for comparisons (e.g., "3.2.1g" -> (3, 2, 1) + suffix 'g')
+            import re
+            # Match version pattern: digits.digits.digits + optional letters
+            match = re.match(r'^(\d+\.\d+\.\d+)([a-zA-Z]+)?$', self.nd_version)
+            if match:
+                version_clean = match.group(1)
+                self.nd_version_suffix = match.group(2)  # e.g., 'g', 'j', or None
+                parts = version_clean.split('.')
+                try:
+                    self.nd_version_tuple = tuple(int(p) for p in parts[:3])
+                except (ValueError, IndexError):
+                    # Fallback to major.minor only
+                    try:
+                        self.nd_version_tuple = (int(parts[0]), int(parts[1]), 0)
+                    except:
+                        pass
+            else:
+                # Fallback for non-standard formats
+                version_clean = re.sub(r'[a-zA-Z]+', '', self.nd_version)
+                parts = version_clean.split('.')
+                if len(parts) >= 2:
                     try:
                         self.nd_version_tuple = tuple(int(p) for p in parts[:3])
                     except (ValueError, IndexError):
-                        # Fallback to major.minor only
                         try:
                             self.nd_version_tuple = (int(parts[0]), int(parts[1]), 0)
                         except:
                             pass
-                else:
-                    # Fallback for non-standard formats
-                    version_clean = re.sub(r'[a-zA-Z]+', '', self.nd_version)
-                    parts = version_clean.split('.')
-                    if len(parts) >= 2:
-                        try:
-                            self.nd_version_tuple = tuple(int(p) for p in parts[:3])
-                        except (ValueError, IndexError):
-                            try:
-                                self.nd_version_tuple = (int(parts[0]), int(parts[1]), 0)
-                            except:
-                                pass
-                print("[INFO] Loaded ND Version: {0}".format(self.nd_version))
-                if self.nd_version_suffix:
-                    print("[DEBUG] Version suffix: {0}".format(self.nd_version_suffix))
+            print("[INFO] Loaded ND Version: {0}".format(self.nd_version))
+            if self.nd_version_suffix:
+                print("[DEBUG] Version suffix: {0}".format(self.nd_version_suffix))
         except Exception as e:
             print("[WARNING] Could not load version: {0}".format(str(e)))
-    
+
+    def is_nd21(self):
+        return bool(self.nd_version_tuple and self.nd_version_tuple[:2] == (2, 1))
+
     def _load_deployment_mode(self):
         """Load deployment mode once from k8-releases.yaml"""
         k8_releases_files = self.cache.find_files("k8-diag/kubectl/k8-releases.yaml")
@@ -292,8 +288,16 @@ class ValidationContext:
         """Load node type and model once from acs_system_config"""
         config_files = self.cache.find_files("acs-checks/acs_system_config")
         if not config_files:
+            if self.is_nd21():
+                for path in ("conf-diag/systemconfig.yaml", "clusterd/syscfg.yaml"):
+                    for config in _find_exact(path):
+                        fields = _read_nd21_node_config(config)
+                        self.node_type = self.node_type or fields.get("nodeType")
+                        self.model = self.model or fields.get("model")
+                        if self.node_type and self.model:
+                            return
             return
-        
+
         try:
             with open(config_files[0], 'r') as f:
                 for line in f:
@@ -931,24 +935,7 @@ _CLUSTER_ALL_FIELDS = (
 
 def acs_cluster_all_to_show_nodes(output):
     """Convert 'acs cluster all' output to 'acs show nodes' format ('' if not parseable)."""
-    nodes = []
-    table = None
-    for line in (output or "").splitlines():
-        if "│" not in line and "|" not in line:
-            continue
-        separator = "│" if "│" in line else "|"
-        cells = [cell.strip() for cell in line.split(separator)[1:-1]]
-        if not cells:
-            continue
-        if cells[0] == "ATTRIBUTES":
-            table = [{} for _ in cells[1:]]
-            nodes.extend(table)
-            continue
-        if table is None:
-            continue
-        for index, value in enumerate(cells[1:len(table) + 1]):
-            table[index][cells[0]] = value
-    nodes = [node for node in nodes if node.get("Name")]
+    nodes = _parse_cluster_all(output)
     if not nodes:
         return ""
     rows = []
@@ -961,18 +948,41 @@ def acs_cluster_all_to_show_nodes(output):
     widths = [max([len(headers[i])] + [len(row[i]) for row in rows]) for i in range(len(headers))]
 
     def border(left, middle, right):
-        return left + middle.join("─" * (width + 2) for width in widths) + right
+        return left + middle.join(u"─" * (width + 2) for width in widths) + right
 
     def cells_line(values):
-        return "│" + "│".join(" " + value.ljust(width) + " " for value, width in zip(values, widths)) + "│"
+        return u"│" + u"│".join(" " + value.ljust(width) + " " for value, width in zip(values, widths)) + u"│"
 
-    lines = [border("┌", "┬", "┐"), cells_line(headers), border("├", "┼", "┤")]
+    lines = [border(u"┌", u"┬", u"┐"), cells_line(headers), border(u"├", u"┼", u"┤")]
     for position, row in enumerate(rows):
         if position:
             lines.append(cells_line(["-" * width for width in widths]))
         lines.append(cells_line(row))
-    lines.append(border("└", "┴", "┘"))
-    return "\n".join(lines) + "\n"
+    lines.append(border(u"└", u"┴", u"┘"))
+    return u"\n".join(lines) + u"\n"
+
+
+def _parse_cluster_all(output):
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    nodes = []
+    table = None
+    for line in (output or "").splitlines():
+        if u"│" not in line and "|" not in line:
+            continue
+        separator = u"│" if u"│" in line else "|"
+        cells = [cell.strip() for cell in line.split(separator)[1:-1]]
+        if not cells:
+            continue
+        if cells[0] == "ATTRIBUTES":
+            table = [{} for _ in cells[1:]]
+            nodes.extend(table)
+            continue
+        if table is None:
+            continue
+        for index, value in enumerate(cells[1:len(table) + 1]):
+            table[index][cells[0]] = value
+    return [node for node in nodes if node.get("Name")]
 
 
 def acs_show_nodes():
@@ -995,6 +1005,95 @@ def _find_exact(relative_path):
             if path.replace("\\", "/").endswith(suffix) or path == relative_path]
 
 
+def _nd21_version(value):
+    if isinstance(value, dict):
+        value = "{0}.{1}.{2}{3}".format(
+            value.get("major", ""), value.get("minor", ""),
+            value.get("maintenance", ""), value.get("patch", ""))
+    if isinstance(value, string_types):
+        match = re.match(r"^(?:Nexus Dashboard\s+)?(2\.1\.\d+[A-Za-z]*)$", value.strip())
+        if match:
+            return match.group(1)
+    return None
+
+
+def _read_nd21_version():
+    for source in ("version.json", "conf-diag/VERSION", "manifest.json"):
+        for path in _find_exact(source):
+            try:
+                with open(path, "r") as stream:
+                    if source == "conf-diag/VERSION":
+                        version = _nd21_version(stream.read())
+                    else:
+                        data = json.load(stream)
+                        version = _nd21_version(data)
+                        if not version and source == "manifest.json" and isinstance(data, dict):
+                            version = _nd21_version(data.get("version")) or _nd21_version(data.get("firmwareVersion"))
+                if version:
+                    return version
+            except (IOError, ValueError):
+                continue
+    return None
+
+
+def _read_nd21_node_config(path):
+    fields = {}
+    try:
+        with open(path, "r") as stream:
+            for line in stream:
+                match = re.match(r"^(nodeType|model):\s*(\S+)\s*$", line)
+                if match:
+                    fields[match.group(1)] = match.group(2).strip("'\"")
+    except IOError:
+        pass
+    return fields
+
+
+def _nd21_nodes(ctx):
+    """Prefer live cluster data. Cache the archive fallback across checks."""
+    if ctx.nd21_nodes is not None:
+        return ctx.nd21_nodes
+    nodes = _parse_cluster_all(run_command("acs cluster all"))
+    if not nodes:
+        for role in ("masters", "workers", "standbys"):
+            paths = _find_exact("clusterd/{0}.json".format(role))
+            if not paths and role != "masters":
+                continue
+            try:
+                with open(paths[0], "r") as stream:
+                    records = json.load(stream)
+                if not isinstance(records, list):
+                    raise ValueError("Expected a node list")
+                for record in records:
+                    if not isinstance(record, dict) or not record.get("name"):
+                        raise ValueError("Expected a named node")
+                    node = {
+                        "Name": record["name"],
+                        "Self": str(record.get("self", False)),
+                        "FirmwareVersion": record.get("firmwareVersion"),
+                        "Role": record.get("role"),
+                        "Status": record.get("status"),
+                    }
+                    for label, key in (("DataNetwork", "dataNetwork"), ("MgmtNetwork", "mgmtNetwork")):
+                        network = record.get(key) or {}
+                        node[label + " Subnet"] = network.get("subnet")
+                        node[label + " IfaceIP"] = network.get("ifaceIP")
+                    nodes.append(node)
+            except (AttributeError, IndexError, IOError, ValueError):
+                nodes = []
+                break
+    ctx.nd21_nodes = nodes
+    return nodes
+
+
+def _nd21_is_self(node):
+    return node["Name"] == NODE_NAME or node.get("Self", "").lower() == "true"
+
+
+def _nd21_not_applicable(check, reason):
+    return CheckResult.set_pass(check, "{0}, check not applicable on ND 2.1".format(reason))
+
+
 def _read_k8_pods():
     """Read the preferred extracted pods listing, parsing columns by header.
 
@@ -1005,6 +1104,8 @@ def _read_k8_pods():
     if not files:
         files = _find_exact("k8-diag/k8-pods")
     if not files:
+        if get_validation_context().is_nd21():
+            return _read_nd21_pods_describe()
         return None
     pods = []
     columns = None
@@ -1018,6 +1119,48 @@ def _read_k8_pods():
             if columns is not None and len(fields) > max(columns.values()):
                 pods.append(dict((name, fields[index]) for name, index in columns.items()))
     return pods
+
+
+def _read_nd21_pods_describe():
+    files = _find_exact("k8-diag/k8-pods-describe")
+    if not files:
+        return None
+
+    def finish(pod, containers):
+        if pod.get("NAME"):
+            pod["READY"] = ""
+            if containers and None not in containers:
+                pod["READY"] = "{0}/{1}".format(containers.count("True"), len(containers))
+            pods.append(pod)
+
+    pods = []
+    pod = {}
+    containers = []
+    in_containers = False
+    try:
+        with open(files[0], "r") as stream:
+            for line in stream:
+                if line.startswith("Name:"):
+                    finish(pod, containers)
+                    pod = {"NAME": line.split(":", 1)[1].strip(), "NAMESPACE": "", "STATUS": ""}
+                    containers = []
+                    in_containers = False
+                elif pod and line[0:1].isalpha():
+                    field, _, value = line.partition(":")
+                    in_containers = field == "Containers"
+                    if field in ("Namespace", "Status"):
+                        pod[field.upper()] = value.strip()
+                elif in_containers:
+                    if re.match(r"^  \S+:\s*$", line):
+                        containers.append(None)
+                    elif containers:
+                        match = re.match(r"^    Ready:\s*(True|False)\s*$", line)
+                        if match:
+                            containers[-1] = match.group(1)
+            finish(pod, containers)
+    except IOError:
+        return None
+    return pods or None
 
 
 def _is_san_deployment():
@@ -1035,6 +1178,17 @@ def _is_san_deployment():
     return False, "No SAN indicator found"
 
 
+def _socket_network(cidr):
+    """Return the address family, width, prefix, and address as an integer."""
+    address, prefix = cidr.split("/", 1)
+    family, width = (socket.AF_INET6, 128) if ":" in address else (socket.AF_INET, 32)
+    prefix = int(prefix)
+    if not 0 <= prefix <= width:
+        raise ValueError("Invalid network prefix")
+    packed = socket.inet_pton(family, address.encode("ascii") if sys.version_info[0] < 3 else address)
+    return family, width, prefix, int(binascii.hexlify(packed), 16)
+
+
 def check_subnet_isolation():
     """Check if data network and management network are in different subnets"""
     print_section("Checking Network Isolation on {0}".format(NODE_NAME))
@@ -1048,11 +1202,27 @@ def check_subnet_isolation():
         }
         return
 
-    # Get node information
-    cmd = "acs show nodes"
-    output = acs_show_nodes()
-    
-    if not output:
+    ctx = get_validation_context()
+    nodes_data = {}
+    missing_subnets = []
+    if ctx.is_nd21():
+        output = ""
+        for node in _nd21_nodes(ctx):
+            name = node["Name"]
+            data_network = node.get("DataNetwork Subnet")
+            mgmt_network = node.get("MgmtNetwork Subnet")
+            if not data_network or not mgmt_network or any(
+                    value in ("0.0.0.0/0", "::/0", "-") for value in (data_network, mgmt_network)):
+                missing_subnets.append(name)
+                continue
+            nodes_data[name] = {"data_networks": [data_network], "mgmt_networks": [mgmt_network]}
+        if not nodes_data and not missing_subnets:
+            return CheckResult.set_warning("subnet_check",
+                "Could not verify management and data subnets on ND 2.1 from acs cluster all or clusterd node lists")
+    else:
+        output = acs_show_nodes()
+
+    if not output and not nodes_data and not missing_subnets:
         print("[WARNING] Could not retrieve node information")
         results["checks"]["subnet_check"]["status"] = "WARNING"
         results["checks"]["subnet_check"]["details"].append("Could not retrieve node information")
@@ -1060,7 +1230,6 @@ def check_subnet_isolation():
     
     # Parse the output to extract data and management network IPs
     # Handle multi-line format where each node can have multiple lines (IPv4 + IPv6)
-    nodes_data = {}  # Use dict to accumulate IPs per node
     current_node_name = None
     
     # Debug: print first few lines to diagnose parsing issues
@@ -1151,7 +1320,7 @@ def check_subnet_isolation():
         if current_node_name and mgmt_network and mgmt_network not in ["0.0.0.0/0", "::/0"]:
             nodes_data[current_node_name]['mgmt_networks'].append(mgmt_network)
     
-    if not nodes_data:
+    if not nodes_data and not missing_subnets:
         print("[WARNING] Could not parse node network information")
         results["checks"]["subnet_check"]["status"] = "WARNING"
         results["checks"]["subnet_check"]["details"].append("Could not parse node network information")
@@ -1175,18 +1344,26 @@ def check_subnet_isolation():
                 
                 # Check if both networks are in the same subnet
                 try:
-                    # Parse networks (works for both IPv4 and IPv6)
-                    data_network = ipaddress.ip_network(unicode(data_ip) if sys.version_info[0] < 3 else data_ip, strict=False)
-                    mgmt_network = ipaddress.ip_network(unicode(mgmt_ip) if sys.version_info[0] < 3 else mgmt_ip, strict=False)
+                    if ipaddress is None:
+                        data_family, width, data_prefix, data_address = _socket_network(data_ip)
+                        mgmt_family, _, mgmt_prefix, mgmt_address = _socket_network(mgmt_ip)
+                        shift = width - min(data_prefix, mgmt_prefix)
+                        same_family = data_family == mgmt_family
+                        overlaps = same_family and data_address >> shift == mgmt_address >> shift
+                    else:
+                        data_network = ipaddress.ip_network(unicode(data_ip) if sys.version_info[0] < 3 else data_ip, strict=False)
+                        mgmt_network = ipaddress.ip_network(unicode(mgmt_ip) if sys.version_info[0] < 3 else mgmt_ip, strict=False)
+                        same_family = data_network.version == mgmt_network.version
+                        overlaps = same_family and data_network.overlaps(mgmt_network)
                     
                     # Skip if comparing IPv4 with IPv6 (different families)
-                    if data_network.version != mgmt_network.version:
+                    if not same_family:
                         print("  [INFO] Skipping comparison - different IP versions (IPv{0} vs IPv{1})".format(
-                            data_network.version, mgmt_network.version))
+                            6 if ":" in data_ip else 4, 6 if ":" in mgmt_ip else 4))
                         continue
                     
                     # Check if networks overlap
-                    if data_network.overlaps(mgmt_network):
+                    if overlaps:
                         print("  [FAIL] Data and management networks are in the same subnet")
                         results["checks"]["subnet_check"]["status"] = "FAIL"
                         results["checks"]["subnet_check"]["details"].append(
@@ -1196,27 +1373,21 @@ def check_subnet_isolation():
                         )
                         all_pass = False
                     else:
-                        # Also check if data IP is in management subnet and vice versa
-                        data_ip_addr = ipaddress.ip_address(unicode(data_ip.split('/')[0]) if sys.version_info[0] < 3 else data_ip.split('/')[0])
-                        mgmt_ip_addr = ipaddress.ip_address(unicode(mgmt_ip.split('/')[0]) if sys.version_info[0] < 3 else mgmt_ip.split('/')[0])
-                        
-                        if data_ip_addr in mgmt_network or mgmt_ip_addr in data_network:
-                            print("  [FAIL] Data and management IPs are in each other's subnets")
-                            results["checks"]["subnet_check"]["status"] = "FAIL"
-                            results["checks"]["subnet_check"]["details"].append(
-                                "Node {0} has overlapping data and management networks: {1}, {2}".format(
-                                    node_name, data_ip, mgmt_ip
-                                )
-                            )
-                            all_pass = False
-                        else:
-                            print("  [PASS] Data and management networks are properly isolated")
+                        print("  [PASS] Data and management networks are properly isolated")
                 except Exception as e:
                     print("  [WARNING] Error checking subnet isolation: {0}".format(str(e)))
-                    results["checks"]["subnet_check"]["status"] = "WARNING"
+                    if not ctx.is_nd21() or results["checks"]["subnet_check"]["status"] != "FAIL":
+                        results["checks"]["subnet_check"]["status"] = "WARNING"
                     results["checks"]["subnet_check"]["details"].append("Error checking subnet isolation for {0}: {1}".format(node_name, str(e)))
                     all_pass = False
     
+    if missing_subnets:
+        all_pass = False
+        if results["checks"]["subnet_check"]["status"] != "FAIL":
+            results["checks"]["subnet_check"]["status"] = "WARNING"
+        CheckResult.add_details("subnet_check",
+            "Could not verify management and data subnets on ND 2.1 for {0}".format(", ".join(missing_subnets)))
+
     # Final status
     if all_pass:
         print("[PASS] All nodes have proper network isolation between data and management networks")
@@ -1234,10 +1405,41 @@ def check_subnet_isolation():
             results["checks"]["subnet_check"]["details"].append("\n{0}".format(explanation))
             results["checks"]["subnet_check"]["details"].append("\n{0}".format(recommendation))
     
+def _check_nd21_node_status(ctx):
+    nodes = _nd21_nodes(ctx)
+    local = next((node for node in nodes if _nd21_is_self(node)), {})
+    results["version"] = _nd21_version(local.get("FirmwareVersion")) or ctx.nd_version
+
+    versions = set(node.get("FirmwareVersion") for node in nodes if node.get("FirmwareVersion"))
+    if len(versions) > 1:
+        CheckResult.set_fail("version_check", "Cluster has inconsistent versions across nodes",
+            explanation="All nodes in the cluster must be on the same ND version for upgrade.",
+            recommendation="Ensure all nodes are upgraded to the same version before proceeding.")
+    elif not local or any(not _nd21_version(node.get("FirmwareVersion")) for node in nodes):
+        CheckResult.set_warning("version_check",
+            "Could not verify cluster version consistency on ND 2.1 from acs cluster all or clusterd node lists")
+    else:
+        CheckResult.set_pass("version_check",
+            "All cluster nodes are on the same version: {0}".format(next(iter(versions))))
+
+    inactive = ["Node not Active: {0}: {1}".format(node["Name"], node["Status"])
+                for node in nodes if node.get("Status") and node["Status"] != "Active"]
+    if inactive:
+        return CheckResult.set_fail("node_status", inactive)
+    if not local or any(not node.get("Status") for node in nodes):
+        return CheckResult.set_warning("node_status",
+            "Could not verify all node states on ND 2.1 from acs cluster all or clusterd node lists")
+    return CheckResult.set_pass("node_status", "All nodes in the cluster are in Active state")
+
+
 def check_node_status():
     """Check node status and network configuration"""
     print_section("Checking Node Status on {0}".format(NODE_NAME))
     update_status("running", "Checking node status", 92)
+
+    ctx = get_validation_context()
+    if ctx.is_nd21():
+        return _check_nd21_node_status(ctx)
     
     # Get ND version
     cmd = "acs version"
@@ -1504,7 +1706,7 @@ def check_disk_space(tech_file):
         results["checks"]["disk_space"]["status"] = "FAIL"
         
         # Store just the specific directories in the details array, NOT the explanation and recommendation
-        results["checks"]["disk_space"]["details"] = high_usage_dirs.copy()
+        results["checks"]["disk_space"]["details"] = list(high_usage_dirs)
         
         # Add explanation and recommendation at the top level of the check results
         results["checks"]["disk_space"]["explanation"] = "Directories with high usage can potentially cause upgrade issues or failures."
@@ -1556,7 +1758,7 @@ def check_disk_space(tech_file):
             results["checks"]["disk_space"]["status"] = "FAIL"
             
             # Store just the high usage directories in details
-            results["checks"]["disk_space"]["details"] = high_usage_dirs.copy()
+            results["checks"]["disk_space"]["details"] = list(high_usage_dirs)
             
             # Add explanation and recommendation at the top level of the check results
             results["checks"]["disk_space"]["explanation"] = "Directories with high usage can potentially cause upgrade issues or failures."
@@ -1578,6 +1780,9 @@ def check_pods(tech_file=None):
     """OPTIMIZED: Memory-efficient pod checking with 80% less memory usage for large clusters"""
     print_section("Checking Kubernetes Pods (Optimized) on {0}".format(NODE_NAME))
     update_status("running", "Optimized kubernetes pod checking", 96)
+
+    if get_validation_context().is_nd21():
+        return _check_nd21_pods()
     
     # OPTIMIZATION: Early termination counters to limit resource usage
     has_problems = False
@@ -1839,7 +2044,7 @@ def check_pods(tech_file=None):
     if has_problems:
         results["checks"]["pod_status"]["status"] = "FAIL"
         # First add ONLY the problem details (without explanation/recommendation)
-        results["checks"]["pod_status"]["details"] = problem_details.copy()
+        results["checks"]["pod_status"]["details"] = list(problem_details)
         
         # Add explanation and recommendation as separate top-level fields
         results["checks"]["pod_status"]["explanation"] = "Pods which are not in a healthy state can cause upgrade issues or failures."
@@ -1847,10 +2052,65 @@ def check_pods(tech_file=None):
     
     return True
 
+
+def _check_nd21_pods():
+    pods = _read_k8_pods()
+    problems = []
+    incomplete = not pods
+    for pod in pods or []:
+        state = pod["STATUS"]
+        ready = re.match(r"^(\d+)/(\d+)$", pod["READY"])
+        if not pod["NAMESPACE"] or not state:
+            incomplete = True
+        elif state in ("Succeeded", "Completed"):
+            continue
+        elif state != "Running" or (ready and int(ready.group(1)) < int(ready.group(2))):
+            problems.append("Pod {0}/{1} is {2} ({3} Ready)".format(
+                pod["NAMESPACE"], pod["NAME"], state, pod["READY"] or "unknown"))
+        elif not ready or int(ready.group(2)) == 0:
+            incomplete = True
+    if problems:
+        return CheckResult.set_fail("pod_status", problems,
+            explanation="Pods which are not in a healthy state can cause upgrade issues or failures.",
+            recommendation="Contact Cisco TAC for assistance in remediating the affected pods.")
+    if incomplete:
+        return CheckResult.set_warning("pod_status",
+            "Could not verify pod readiness on ND 2.1 from k8-pods or k8-diag/k8-pods-describe")
+    return CheckResult.set_pass("pod_status", "All pods in the tech support are healthy or completed")
+
+
+_ND21_HEALTHY_LINES = {
+    "data network is reachable to all nodes",
+    "clusterd is healthy",
+    "k8s: etcd cluster is ready",
+    "k8s: apiserver is reachable",
+    "k8s: all nodes are ready",
+    "k8s: cluster is healthy",
+}
+
+
+def _check_nd21_health():
+    stdout, _, returncode = run_command_unified("acs health -d")
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    issues = [line for line in lines if re.search(
+        r"\b(?:not (?:healthy|ready|reachable)|unhealthy|unreachable|failed)\b", line, re.I)]
+    if issues:
+        return CheckResult.set_fail("system_health", issues,
+            explanation="The system is not in a healthy state. Services might be failing or resource usage might be high.",
+            recommendation="Contact Cisco TAC for assistance in remediation of system health.")
+    if returncode == 0 and _ND21_HEALTHY_LINES.issubset(line.lower() for line in lines):
+        return CheckResult.set_pass("system_health", "acs health -d indicates the node is healthy")
+    return CheckResult.set_warning("system_health",
+        "Could not verify data network, clusterd, and Kubernetes health from acs health -d on ND 2.1")
+
+
 def check_system_health(tech_file=None):
     """Check overall system health"""
     print_section("Checking System Health on {0}".format(NODE_NAME))
     update_status("running", "Checking system health", 98)
+
+    if get_validation_context().is_nd21():
+        return _check_nd21_health()
 
     # If the orchestrator pre-fetched 'acs health' via SSH (4.1.x local mode), use
     # that as the authoritative source.  It reflects the current state of the node,
@@ -1983,6 +2243,8 @@ def check_nxos_discovery_service(tech_file):
     # Use shared context and cache
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("nxos_discovery_service", "CSCwm97680 applies from ND 3.1.1")
     
     # Helper function to set WARNING status with consistent message
     def set_warning_status(reason):
@@ -2113,6 +2375,8 @@ def check_backup_failure(tech_file):
     # Use shared context
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("backup_failure_check", "The backup job defects apply from ND 3.2")
     
     # Check ND version applicability (only 3.2.x through 3.x)
     if ctx.is_version_applicable(4, 1):
@@ -2334,6 +2598,21 @@ def ping(host):
         print("[ERROR] Ping reachability check failed: {0}".format(str(e)))
         return False
 
+def _read_nd21_nameservers():
+    for path in _find_exact("clusterd/clusterctl"):
+        try:
+            with open(path, "rb") as stream:
+                for line in stream:
+                    cells = line.decode("utf-8", "replace").replace(u"│", "|").split("|")
+                    if len(cells) >= 4 and cells[1].strip() == "NameServers":
+                        match = re.match(r"^\[(.*)\]$", cells[2].strip())
+                        if match:
+                            return match.group(1).split()
+        except IOError:
+            continue
+    return None
+
+
 def check_nameserver_duplicates(tech_file):
     """
     Check for duplicate nameservers in acs_system_config
@@ -2365,7 +2644,8 @@ def check_nameserver_duplicates(tech_file):
             if config_files:
                 break
     
-    if not config_files:
+    legacy = not config_files and ctx.is_nd21()
+    if not config_files and not legacy:
         print("[WARNING] acs_system_config file not found in tech support")
         results["checks"]["nameserver_duplicate_check"]["status"] = "WARNING"
         results["checks"]["nameserver_duplicate_check"]["details"] = [
@@ -2373,46 +2653,51 @@ def check_nameserver_duplicates(tech_file):
         ]
         return False
     
-    # Use the first found config file
-    config_file = config_files[0]
-    print("Parsing acs_system_config: {0}".format(os.path.basename(config_file)))
-
     try:
-        # Read the config file
-        with open(config_file, 'r') as f:
-            content = f.read()
-
-        # Parse the nameServers list.
-        # Prefer PyYAML when available; fall back to a simple line scanner for
-        # environments where the script runs locally (4.1.x mode) and PyYAML is
-        # not installed on the admin machine.
-        # The fallback is safe because acs_system_config is a flat, fixed-format
-        # file — the nameServers block is a plain YAML sequence with no nesting,
-        # anchors, or multi-line scalars, so a line scanner is fully correct.
-        if yaml is not None:
-            config_data = yaml.safe_load(content)
-            nameservers = config_data.get('nameServers') if config_data else None
-        else:
-            print("[INFO] PyYAML not available; using built-in line scanner for acs_system_config")
-            nameservers = []
-            in_nameservers = False
-            for line in content.splitlines():
-                stripped = line.strip()
-                if stripped == 'nameServers:':
-                    in_nameservers = True
-                    continue
-                if in_nameservers:
-                    # A YAML list item under nameServers starts with '- '
-                    if stripped.startswith('- '):
-                        value = stripped[2:].strip()
-                        if value:
-                            nameservers.append(value)
-                    elif stripped and not stripped.startswith('#'):
-                        # Any non-empty, non-comment line that is not a list item
-                        # signals the start of the next top-level key
-                        break
+        if legacy:
+            nameservers = _read_nd21_nameservers()
+            if nameservers is None:
+                return CheckResult.set_warning("nameserver_duplicate_check",
+                    "Could not verify NameServers on ND 2.1 from clusterd/clusterctl")
             if not nameservers:
-                nameservers = None
+                return CheckResult.set_pass("nameserver_duplicate_check", "No nameservers configured")
+        else:
+            config_file = config_files[0]
+            print("Parsing acs_system_config: {0}".format(os.path.basename(config_file)))
+            with open(config_file, 'r') as f:
+                content = f.read()
+
+            # Parse the nameServers list.
+            # Prefer PyYAML when available; fall back to a simple line scanner for
+            # environments where the script runs locally (4.1.x mode) and PyYAML is
+            # not installed on the admin machine.
+            # The fallback is safe because acs_system_config is a flat, fixed-format
+            # file — the nameServers block is a plain YAML sequence with no nesting,
+            # anchors, or multi-line scalars, so a line scanner is fully correct.
+            if yaml is not None:
+                config_data = yaml.safe_load(content)
+                nameservers = config_data.get('nameServers') if config_data else None
+            else:
+                print("[INFO] PyYAML not available; using built-in line scanner for acs_system_config")
+                nameservers = []
+                in_nameservers = False
+                for line in content.splitlines():
+                    stripped = line.strip()
+                    if stripped == 'nameServers:':
+                        in_nameservers = True
+                        continue
+                    if in_nameservers:
+                        # A YAML list item under nameServers starts with '- '
+                        if stripped.startswith('- '):
+                            value = stripped[2:].strip()
+                            if value:
+                                nameservers.append(value)
+                        elif stripped and not stripped.startswith('#'):
+                            # Any non-empty, non-comment line that is not a list item
+                            # signals the start of the next top-level key
+                            break
+                if not nameservers:
+                    nameservers = None
 
         if not nameservers:
             print("[WARNING] No nameServers section found in acs_system_config")
@@ -2508,6 +2793,9 @@ def check_legacy_ndi_elasticsearch(tech_file):
     # Use shared context and cache
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("legacy_ndi_elasticsearch_check",
+            "CSCwr43810 checks for the ND 3.2 to 4.1+ migration")
     
     # Check ND version - bypass check for 4.1 and later
     # Rationale: If the system is already on 4.1+, it means the upgrade to 4.1 
@@ -2678,6 +2966,8 @@ def check_ntp_authentication(tech_file):
     # Use shared context and cache
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("ntp_auth_check", "CSCwr97181 applies to upgrades from ND 3.2.x")
     
     # Check ND version - this check only applies to ND 3.2.x
     if not ctx.nd_version:
@@ -2876,16 +3166,35 @@ def check_ping_reachability():
     print_section("Checking Node Reachability on {0}".format(NODE_NAME))
     update_status("running", "Checking node reachability", 92)
     
-    # Get all other nodes from ACS
-    cmd = "acs show nodes"
-    output = acs_show_nodes()
-    
-    if not output:
+    ctx = get_validation_context()
+    node_ips = []
+    missing_ips = []
+    if ctx.is_nd21():
+        nodes = _nd21_nodes(ctx)
+        if not nodes or not any(_nd21_is_self(node) for node in nodes):
+            return CheckResult.set_warning("ping_check",
+                "Could not verify peer addresses on ND 2.1 from acs cluster all or clusterd node lists")
+        for node in nodes:
+            if _nd21_is_self(node):
+                continue
+            for network, ip_type in (("DataNetwork", "data"), ("MgmtNetwork", "mgmt")):
+                address = node.get(network + " IfaceIP") or node.get(network + " Subnet") or ""
+                address = address.split("/", 1)[0]
+                try:
+                    _, _, _, numeric_address = _socket_network(address + "/0")
+                except (socket.error, ValueError):
+                    numeric_address = 0
+                if not numeric_address:
+                    missing_ips.append("{0} ({1})".format(node["Name"], ip_type))
+                else:
+                    node_ips.append((node["Name"], address, ip_type))
+        output = ""
+    else:
+        output = acs_show_nodes()
+
+    if not ctx.is_nd21() and not output:
         print("[WARNING] Could not retrieve node information")
         return CheckResult.set_warning("ping_check", "Could not retrieve node information")
-    
-    # Extract IPs from node output
-    node_ips = []
     
     # Debug: print first few lines
     lines = output.strip().split('\n')
@@ -2976,7 +3285,7 @@ def check_ping_reachability():
     # Set final status based on results
     if failed_pings:
         # Add explanation and recommendation to details
-        details = failed_pings.copy()
+        details = list(failed_pings)
         details.append("")
         details.append("Explanation:")
         details.append("Network reachability must be in place between Nexus Dashboard nodes to ensure a successful upgrade.")
@@ -2985,6 +3294,9 @@ def check_ping_reachability():
         details.append("Debug connectivity issues between any affected nodes and contact Cisco TAC for assistance if required.")
         
         CheckResult.set_fail("ping_check", details)
+    elif missing_ips:
+        CheckResult.set_warning("ping_check",
+            "Could not verify peer reachability on ND 2.1. Missing IPs for {0}".format(", ".join(missing_ips)))
     else:
         print("[PASS] All nodes are reachable")
         CheckResult.set_pass("ping_check", "Node can ping all mgmt and data ips in the cluster")
@@ -3035,7 +3347,14 @@ def check_CA_CSCwm35992(tech_file):
     sm_path_files = cache.find_files("*/sm/sm.log*")
     sm_log_files.extend(sm_path_files)
     
-    if sm_log_files:
+    if ctx.is_nd21():
+        matches, complete = _search_nd21_logs(sm_log_files, search_string)
+        if not matches and not complete:
+            return set_warning_status(
+                "Could not read SM logs on ND 2.1",
+                "Could not verify the CA certificate name check on ND 2.1 without readable SM logs")
+        files_found = complete
+    elif sm_log_files:
         files_found = True
         print("Found {0} SM log files in extracted tech support".format(len(sm_log_files)))
         
@@ -3134,6 +3453,22 @@ def check_CA_CSCwm35992(tech_file):
         
         return True
 
+def _search_nd21_logs(paths, marker):
+    matches = []
+    complete = bool(paths)
+    needle = marker.encode("ascii")
+    for path in paths:
+        try:
+            stream = gzip.GzipFile(filename=path, mode="rb") if path.endswith(".gz") else open(path, "rb")
+            with stream:
+                for line in stream:
+                    if needle in line:
+                        matches.append(line.decode("utf-8", "replace").strip())
+        except (IOError, EOFError, zlib.error):
+            complete = False
+    return matches, complete
+
+
 @robust_check("iso_check")
 def check_ISOs_CSCwn94394(tech_file):
     """OPTIMIZED: Multiple ISOs bug check using file cache and unified commands"""
@@ -3156,7 +3491,12 @@ def check_ISOs_CSCwn94394(tech_file):
     cache = get_file_cache()
     boot_hook_files = cache.find_files("boot-hook*")
     
-    if boot_hook_files:
+    if ctx.is_nd21():
+        matches, files_examined = _search_nd21_logs(boot_hook_files, search_string)
+        if not matches and not files_examined:
+            return CheckResult.set_warning("iso_check",
+                "Could not verify the multiple ISO check on ND 2.1 without readable boot-hook logs")
+    elif boot_hook_files:
         files_examined = True
         print("Found {0} boot-hook log files in extracted tech support".format(len(boot_hook_files)))
         
@@ -3219,7 +3559,10 @@ def check_ISOs_CSCwn94394(tech_file):
         # Look for ISO list with a similar unified approach for efficiency
         quoted_node_dir = shell_quote(node_dir)
         iso_search_cmd = "zgrep 'iso list' {0}/conf-diag/boot-hook* 2>/dev/null || zgrep 'iso list' {0}/boot-hook* 2>/dev/null || true".format(quoted_node_dir)
-        iso_output = run_command(iso_search_cmd)
+        if ctx.is_nd21():
+            iso_output = "\n".join(_search_nd21_logs(boot_hook_files, "iso list")[0])
+        else:
+            iso_output = run_command(iso_search_cmd)
         
         if iso_output and "iso list" in iso_output:
             iso_lines = iso_output.strip().split('\n')
@@ -3362,15 +3705,23 @@ def check_dcnm_lic(tech_file):
     """Detect unready NDFC licensing pods on every ND version (CSCwx53713)."""
     print_section("Dcnm Lic Readiness Check (CSCwx53713) on {0}".format(NODE_NAME))
     update_status("running", "Checking dcnm-lic readiness", 95)
+    nd21 = get_validation_context().is_nd21()
     pods = _read_k8_pods()
     result = {"status": "PASS", "details": []}
     results["checks"]["dcnm_lic_check"] = result
-    if pods is None:
+    if nd21 and not pods:
+        result.update(status="WARNING", details=[
+            "Could not verify dcnm-lic readiness on ND 2.1 from k8-pods or k8-diag/k8-pods-describe"])
+    elif pods is None:
         result.update(status="WARNING", details=["k8-pods not found"])
     else:
         licensing_pods = [pod for pod in pods if pod["NAME"].startswith("dcnm-lic-")]
+        incomplete = False
         for pod in licensing_pods:
             ready = re.match(r'^(\d+)/(\d+)$', pod["READY"])
+            if nd21 and (not ready or not int(ready.group(2)) or not pod["NAMESPACE"] or not pod["STATUS"]):
+                incomplete = True
+                continue
             if ready and int(ready.group(1)) < int(ready.group(2)):
                 result["details"].append("Pod {0}/{1} is {2} but not Ready ({3})".format(
                     pod["NAMESPACE"], pod["NAME"], pod["STATUS"], pod["READY"]))
@@ -3380,8 +3731,12 @@ def check_dcnm_lic(tech_file):
                 explanation="Due to CSCwx53713, an ND upgrade can fail and require a re-image and restore when the NDFC licensing pod (dcnm-lic) is Running but not Ready before the upgrade.",
                 recommendation="Do not start the upgrade. Contact Cisco TAC to recover the dcnm-lic pod before upgrading.",
                 reference="https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwx53713")
+        elif incomplete:
+            result.update(status="WARNING", details=["Could not verify all dcnm-lic container readiness on ND 2.1"])
         elif licensing_pods:
             result["details"] = ["All dcnm-lic pods are Ready"]
+        elif nd21:
+            result["details"] = ["No dcnm-lic pods in the ND 2.1 pod inventory, check not applicable on ND 2.1"]
         else:
             result["details"] = ["No dcnm-lic pod found (NDFC not deployed), check not applicable"]
     print("[{0}] {1}".format(result["status"], "; ".join(result["details"])))
@@ -3531,6 +3886,8 @@ def check_cdb_secure_volume(tech_file):
     print_section("CDB Secure Volume Expansion Check (CSCwv17039) on {0}".format(NODE_NAME))
     update_status("running", "Checking CDB secure volume expansion space", 98)
     ctx = get_validation_context()
+    if ctx.is_nd21():
+        return _nd21_not_applicable("cdb_secure_volume_check", "The CDB secure volume expansion requires ND 4.x")
     result = {"status": "PASS", "details": []}
     results["checks"]["cdb_secure_volume_check"] = result
     gib = float(1024 ** 3)
@@ -3615,7 +3972,12 @@ def get_cluster_node_count():
     Returns the count of nodes with Master role and Active status.
     """
     try:
-        cmd = "acs show nodes"
+        ctx = get_validation_context()
+        if ctx.is_nd21():
+            nodes = _nd21_nodes(ctx)
+            if not nodes:
+                return None
+            return sum(1 for node in nodes if node.get("Role") == "Master" and node.get("Status") == "Active")
         output = acs_show_nodes()
         
         if not output:
@@ -3871,6 +4233,8 @@ def check_persistent_ip_config(tech_file):
     # Use shared context and cache
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("persistent_ip_check", "This persistent IP requirement applies from ND 3.2")
     
     # Check ND version - this check only applies to ND 3.2 and later
     if not ctx.nd_version:
@@ -4163,6 +4527,8 @@ def check_atom0_nvme(tech_file):
     # If Virtual, skip the check (PASS)
     if ctx.node_type == "Virtual":
         print("[PASS] Virtual ND node - NVME check not applicable")
+        if ctx.is_nd21():
+            return _nd21_not_applicable("atom0_nvme_check", "Virtual nodes do not have physical NVMe drives")
         return CheckResult.set_pass("atom0_nvme_check", "Virtual ND (check not applicable)")
     
     # Check model - G5 models (ND-NODE-G5S, ND-NODE-G5ST, ND-NODE-G5L, ND-NODE-G5LT) do not have NVME drives
@@ -4284,6 +4650,8 @@ def check_atom0_vg(tech_file):
     # Use shared context and cache
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("atom0_vg_check", "CSCwr43515 applies to ND 3.0.x")
     
     # CSCwr43515 applies only to ND 3.0.x. Use the parsed numeric tuple so
     # suffixes such as 3.0.2h remain applicable without string-prefix errors.
@@ -4432,6 +4800,8 @@ def check_vnd_app_large(tech_file):
     # Use shared context and cache
     ctx = get_validation_context()
     cache = ctx.cache
+    if ctx.is_nd21():
+        return _nd21_not_applicable("vnd_app_large_check", "CSCws77374 applies to the ND 3.2.x App-Large profile")
     
     # Step 1: Check ND version - only applicable for 3.2.x
     if not ctx.nd_version:
