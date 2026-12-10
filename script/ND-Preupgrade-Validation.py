@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.39 (December 10, 2026)
+Version: 1.0.40 (December 10, 2026)
 """
 
 import re
@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.39-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.40-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -4785,6 +4785,14 @@ def _run_api_checks(node_manager, version, password, domain="DefaultAuth", api_u
                     "nxapi_cert_verify_state", conn_details,
                     explanation=conn_explanation, recommendation=NXAPI_CERT_VERIFY_MANUAL_STEPS
                 )
+            # smtp_host: ND 4.x
+            api_check_results["smtp_host"] = APICheckResult.set_warning(
+                "smtp_host", conn_details,
+                explanation=conn_explanation,
+                recommendation="Verify every SMTP email server under Admin > System Settings > General > Email has a valid hostname or IP address."
+            ) if not (version and get_version_tuple(version)[0] < 4) else APICheckResult.set_pass(
+                "smtp_host", f"ND version {version} is not 4.x, check not applicable"
+            )
             # epl_retention: recommendation only; not verified without API access
             api_check_results["epl_retention"] = APICheckResult.set_pass(
                 "epl_retention", "Endpoint Locator retention not verified (API login failed)"
@@ -4833,6 +4841,11 @@ def _run_api_checks(node_manager, version, password, domain="DefaultAuth", api_u
         result = check_l4l7_service_function_duplicates(api_client, version)
         api_check_results["l4l7_service_function_duplicates"] = result
         logger.info(f"[API] l4l7_service_function_duplicates: {result['status']}")
+
+        logger.info(f"[API] Running smtp_host check (ND version {version})")
+        result = check_smtp_host(api_client, version)
+        api_check_results["smtp_host"] = result
+        logger.info(f"[API] smtp_host: {result['status']}")
 
         logger.info(f"[API] Running epl_retention check (ND version {version})")
         result = check_epl_retention(api_client, version)
@@ -5792,6 +5805,14 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                         "nxapi_cert_verify_state", conn_details,
                         explanation=conn_explanation, recommendation=NXAPI_CERT_VERIFY_MANUAL_STEPS
                     )
+                # smtp_host: ND 4.x
+                api_check_results["smtp_host"] = APICheckResult.set_warning(
+                    "smtp_host", conn_details,
+                    explanation=conn_explanation,
+                    recommendation="Verify every SMTP email server under Admin > System Settings > General > Email has a valid hostname or IP address."
+                ) if not (version and get_version_tuple(version)[0] < 4) else APICheckResult.set_pass(
+                    "smtp_host", f"ND version {version} is not 4.x, check not applicable"
+                )
                 # epl_retention: recommendation only; not verified without API access
                 api_check_results["epl_retention"] = APICheckResult.set_pass(
                     "epl_retention", "Endpoint Locator retention not verified (API login failed)"
@@ -5856,6 +5877,14 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                 logger.warning(f"[API] API check WARNING (l4l7_service_function_duplicates): {result['details']}")
             else:
                 logger.info(f"[API] API check PASSED (l4l7_service_function_duplicates): {result['details']}")
+
+            logger.info(f"[API] Starting API check for SMTP email server hosts with ND version {version}")
+            result = check_smtp_host(api_client, version)
+            api_check_results["smtp_host"] = result
+            if result["status"] in ("FAIL", "WARNING"):
+                logger.warning(f"[API] API check {result['status']} (smtp_host): {result['details']}")
+            else:
+                logger.info(f"[API] API check PASSED (smtp_host): {result['details']}")
 
             logger.info(f"[API] Starting API check for Endpoint Locator retention with ND version {version}")
             result = check_epl_retention(api_client, version)
@@ -7235,6 +7264,115 @@ def check_epl_retention(api_client, version=None):
         )
 
 
+ND_EMAIL_SETTINGS_PATH = "/api/v1/infra/settings/general/email"
+SMTP_HOST_REFERENCE = "https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv05468"
+_RFC1123_LABEL = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _valid_smtp_host(host):
+    """True for an IPv4/IPv6 address or an RFC 1123 hostname."""
+    import ipaddress
+
+    host = host or ""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host[:-1].split(".") if host.endswith(".") else host.split(".")
+    return 0 < len(host) <= 253 and all(_RFC1123_LABEL.match(label) for label in labels)
+
+
+def check_smtp_host(api_client, version=None):
+    """
+    API-based check for SMTP email servers with an invalid host (CSCwv05468).
+
+    The ND 4.3.1+ upgrade validation (PreUpdateValidate) fails when any SMTP email
+    server has an empty host or a host that is not an RFC 1123 hostname or IP address.
+    Clusters imported or upgraded from DCNM/NDFC get an entry named
+    smtp_server_callhome copied from the NDFC call-home settings.
+    """
+    logger = logging.getLogger(__name__)
+    check_name = "smtp_host"
+
+    def _get(path):
+        # The ND gateway intermittently answers 500 "problem proxying the request"; retry 5xx.
+        for delay in (1, 2, 4, None):
+            try:
+                return api_client.get(path, suppress_error_log=True, timeout=60)
+            except Exception as err:
+                code = getattr(err, 'code', None)
+                if delay is None or not (isinstance(code, int) and code >= 500):
+                    raise
+                time.sleep(delay)
+
+    try:
+        if version:
+            major = get_version_tuple(version)[0]
+            if major and major < 4:
+                return APICheckResult.set_pass(
+                    check_name, f"ND version {version} is not 4.x, check not applicable")
+        if not api_client.is_authenticated():
+            return APICheckResult.set_warning(
+                check_name, "API client not authenticated - SMTP email servers not verified",
+                explanation="Could not authenticate to ND management interface",
+                recommendation="Verify every SMTP email server under Admin > System Settings > General > Email has a valid hostname or IP address.")
+        try:
+            settings = _get(ND_EMAIL_SETTINGS_PATH)
+        except Exception as fetch_err:
+            if getattr(fetch_err, 'code', None) == 404:
+                return APICheckResult.set_pass(
+                    check_name, "ND email settings API not available on this release - check not applicable")
+            raise
+        servers = settings.get("emails") if isinstance(settings, dict) else None
+        if not isinstance(servers, list):
+            raise ValueError("unexpected email settings response")
+
+        invalid = []
+        smtp_count = 0
+        for server in servers:
+            if not isinstance(server, dict) or str(server.get("emailServerType") or "SMTP").upper() != "SMTP":
+                continue
+            smtp_count += 1
+            host = server.get("smtpHost")
+            if not isinstance(host, str) or not _valid_smtp_host(host):
+                shown = "empty" if not host else repr(host)
+                invalid.append(f"SMTP email server '{server.get('name')}' has an invalid host ({shown})")
+
+        if invalid:
+            result = APICheckResult.set_fail(
+                check_name,
+                invalid[0],
+                explanation=(
+                    "The ND 4.3.1 and later upgrade validation fails with \"SMTP email server(s) missing a valid "
+                    "hostname\" when an SMTP email server host is empty or is not a valid hostname or IP address "
+                    "(CSCwv05468). Clusters imported or upgraded from DCNM/NDFC carry the NDFC call-home SMTP "
+                    "host as 'smtp_server_callhome'."
+                ),
+                recommendation=(
+                    "Before upgrading, edit or delete the listed email server under Admin > System Settings > "
+                    "General > Email so that its SMTP host is a valid hostname or IP address."
+                ),
+                reference=SMTP_HOST_REFERENCE
+            )
+            result["details"] = invalid
+            return result
+        if not smtp_count:
+            return APICheckResult.set_pass(check_name, "No SMTP email servers configured")
+        return APICheckResult.set_pass(
+            check_name, f"All {smtp_count} SMTP email server(s) have a valid host")
+
+    except Exception as e:
+        logger.debug(f"[API] Error during SMTP host check: {str(e)}", exc_info=True)
+        return APICheckResult.set_warning(
+            check_name,
+            f"Error during API check: {str(e)}",
+            explanation="Could not read the ND email server settings",
+            recommendation="Verify every SMTP email server under Admin > System Settings > General > Email has a valid hostname or IP address.",
+            reference=SMTP_HOST_REFERENCE
+        )
+
+
 # Reserved keyword prefixes that can block tenant uplift during upgrade (CSCwt87466)
 RESERVED_TENANT_PREFIXES = ("default", "all", "none", "null", "mgmt")
 
@@ -7593,6 +7731,7 @@ def _aggregate_report_checks(all_results):
         "nxapi_cert_verify_state_check",  # API check - cluster-level (after telemetry)
         "l4l7_service_function_duplicates_check",  # API check - cluster-level (NDFC, CSCwu17530)
         "epl_retention_check",  # API check - cluster-level (NDFC Endpoint Locator, CSCwy29853)
+        "smtp_host_check",  # API check - cluster-level (ND email settings, CSCwv05468)
         "nxos_discovery_service",
         "backup_failure_check",
         "nameserver_duplicate_check",
@@ -7921,6 +8060,7 @@ def generate_report(all_results, version, overall_status, timing_info=None, skip
                 "dcnm_lic_check": "Dcnm Lic Readiness Check",
                 "l4l7_service_function_duplicates_check": "L4-L7 Service Function Duplicates Check",
                 "epl_retention_check": "Endpoint Locator Retention Check",
+                "smtp_host_check": "SMTP Email Server Host Check",
             }.get(check_name, check_name.replace("_", " ").title()))
             
             # Determine the status indicator for console
