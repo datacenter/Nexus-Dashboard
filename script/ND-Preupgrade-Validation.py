@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.40 (December 10, 2026)
+Version: 1.0.41 (December 10, 2026)
 """
 
 import re
@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.40-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.41-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -7160,6 +7160,14 @@ EPL_RETENTION_RECOMMENDATION = (
 )
 
 
+def _name_list(names, limit=5):
+    """Join names, keeping report lines short on clusters with many fabrics."""
+    names = list(names)
+    if len(names) <= limit:
+        return ", ".join(names)
+    return f"{', '.join(names[:limit])} and {len(names) - limit} more"
+
+
 def check_epl_retention(api_client, version=None):
     """
     API-based recommendation for Endpoint Locator data retention (CSCwy29853).
@@ -7219,7 +7227,7 @@ def check_epl_retention(api_client, version=None):
         if not telemetry_fabrics:
             return APICheckResult.set_pass(
                 check_name,
-                f"Endpoint Locator is enabled on {', '.join(epl_fabrics)} but telemetry is not enabled on any "
+                f"Endpoint Locator is enabled on {_name_list(epl_fabrics)} but telemetry is not enabled on any "
                 f"fabric - check not applicable")
 
         days = None
@@ -7235,7 +7243,7 @@ def check_epl_retention(api_client, version=None):
         retention = f"{days} days" if days is not None else "unknown"
         result = APICheckResult.set_warning(
             check_name,
-            f"Endpoint Locator is enabled on {', '.join(epl_fabrics)}",
+            f"Endpoint Locator is enabled on {_name_list(epl_fabrics)}",
             explanation=(
                 "With Endpoint Locator and telemetry both enabled (on any fabrics), OpenSearch can stay in "
                 "yellow state for a long time during node events such as upgrade reboots (CSCwy29853)."
@@ -7244,8 +7252,8 @@ def check_epl_retention(api_client, version=None):
             reference=EPL_RETENTION_REFERENCE
         )
         result["details"] = [
-            f"Endpoint Locator is enabled on {', '.join(epl_fabrics)}",
-            f"Telemetry is enabled on {', '.join(telemetry_fabrics)}",
+            f"Endpoint Locator is enabled on {_name_list(epl_fabrics)}",
+            f"Telemetry is enabled on {_name_list(telemetry_fabrics)}",
             f"Endpoint Locator history data retention is {retention} (recommended: {EPL_RETENTION_TARGET_DAYS})",
         ]
         return result
@@ -7256,7 +7264,7 @@ def check_epl_retention(api_client, version=None):
             return APICheckResult.set_pass(check_name, f"Endpoint Locator retention not verified: {str(e)}")
         return APICheckResult.set_warning(
             check_name,
-            f"Endpoint Locator is enabled on {', '.join(epl_fabrics)}, but telemetry or retention could not be "
+            f"Endpoint Locator is enabled on {_name_list(epl_fabrics)}, but telemetry or retention could not be "
             f"read: {str(e)}",
             explanation="Could not complete the Endpoint Locator retention check (CSCwy29853)",
             recommendation="Verify whether telemetry is enabled on any fabric. If it is, " + EPL_RETENTION_RECOMMENDATION,
