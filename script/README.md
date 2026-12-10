@@ -114,9 +114,8 @@ Most dependencies are part of Python's standard library. For the few external de
    - **Windows:** Consider using WSL (Windows Subsystem for Linux) for best compatibility
 
 ### Dependencies Overview
-- **ipaddr/ipaddress**: For IP address validation and manipulation
-  - `ipaddr` package for Python 2.7 (worker script on older ND nodes)
-  - Built-in `ipaddress` module for Python 3+ (main script and newer ND nodes)
+- **ipaddress**: Built-in on Python 3+. The worker no longer needs the `ipaddr` package on Python 2.7 nodes;
+  it uses a standard-library fallback.
 - **sshpass**: External system tool for password-based SSH authentication
 - All other dependencies are part of Python's standard library
 
@@ -141,6 +140,12 @@ add-on from the same release.
 ### Compatibility Notes
 - ND validation requires Python 3.7+ on the host running the script; it also runs on 3.6. NDO modes require Python 3.8+. See [Python Requirements](#python-requirements).
 - The worker script is Python 2.7+ compatible to accommodate ND nodes on versions prior to 3.0.
+- On ND 2.1, the worker reads the 2.1 techsupport layout. System health uses live `acs health -d`,
+  the ping check uses live ping, and pod and dcnm-lic readiness come from the archived pod details.
+  The CA certificate check warns when SM logs are unavailable.
+- On ND 2.1, these checks PASS as not applicable (their defects start on later releases): persistent IP,
+  NXOS Discovery Service, backup failure, legacy NDI ElasticSearch, NTP authentication, atom0 vg,
+  vND App Large and CDB secure volume. The NVME check applies only to physical nodes.
 
 ### Passwords in scripts and automation
 By default the script prompts for passwords; this is the recommended way. For unattended runs, set the password in the environment instead of on the command line:

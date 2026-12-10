@@ -8,10 +8,11 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.38 (December 10, 2026)
+Version: 1.0.39 (December 10, 2026)
 """
 
 import re
+import shutil
 import subprocess
 import threading
 import platform
@@ -35,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.38-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.39-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -445,6 +446,43 @@ def is_valid_host(host):
     """Validate if the string is a valid IPv4/IPv6 address or hostname/FQDN"""
     return is_valid_ip(host) or is_valid_fqdn(host)
 
+def _count_ssh_connections():
+    """Count established TCP connections with SSH on either endpoint."""
+    def count_proc_table(stream):
+        count = 0
+        for line in stream:
+            fields = line.split()
+            if len(fields) >= 4 and fields[3] == "01":
+                if any(endpoint.endswith(":0016") for endpoint in fields[1:3]):
+                    count += 1
+        return count
+
+    try:
+        with open("/proc/net/tcp") as stream:
+            count = count_proc_table(stream)
+    except FileNotFoundError:
+        netstat = shutil.which("netstat")
+        if not netstat:
+            return 5
+        output = subprocess.check_output(
+            [netstat, "-an", "-p", "tcp"], stderr=subprocess.DEVNULL,
+            universal_newlines=True, timeout=5,
+        )
+        count = 0
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) >= 6 and fields[0].startswith("tcp") and fields[-1] == "ESTABLISHED":
+                if any(re.search(r"[:.]22$", endpoint) for endpoint in fields[3:5]):
+                    count += 1
+        return count
+
+    try:
+        with open("/proc/net/tcp6") as stream:
+            return count + count_proc_table(stream)
+    except FileNotFoundError:
+        return count
+
+
 def check_system_resources():
     """
     Check system resources to determine optimal parallelism for worker script deployment.
@@ -494,10 +532,7 @@ def check_system_resources():
     
     # Check current SSH connections
     try:
-        conn_count = int(subprocess.check_output(
-            "netstat -ant | grep ESTABLISHED | grep ':22' | wc -l", 
-            shell=True, universal_newlines=True
-        ).strip())
+        conn_count = _count_ssh_connections()
         resources["current_connections"] = conn_count
         logger.debug(f"Currently active SSH connections: {conn_count}")
     except Exception as e:
@@ -1330,6 +1365,9 @@ class NDNodeManager:
                     converted = acs_cluster_all_to_show_nodes(process.stdout.decode('utf-8', 'replace'))
                     logger.debug("Converted 'acs cluster all' output: " + converted)
                     self.nodes = self._parse_node_output(converted)
+                    nd21_version = _nd21_version_from_node_table(converted)
+                    if nd21_version:
+                        self.version = nd21_version
             self.discovered_nodes = [dict(node) for node in self.nodes]
 
             # If we didn't get any nodes, inform the user instead of using hardcoded values
@@ -2183,6 +2221,19 @@ def acs_cluster_all_to_show_nodes(output):
         lines.append(cells_line(row))
     lines.append(border("\u2514", "\u2534", "\u2518"))
     return "\n".join(lines) + "\n"
+
+
+def _nd21_version_from_node_table(output):
+    """Use the self node's firmware version for the ND 2.1 controller."""
+    versions = []
+    for line in output.splitlines():
+        fields = [field.strip() for field in line.split("\u2502")[1:-1]]
+        if len(fields) < 3 or not re.fullmatch(r"2\.1\.\d+[A-Za-z]*", fields[2]):
+            continue
+        if fields[0].startswith("*"):
+            return fields[2]
+        versions.append(fields[2])
+    return versions[0] if versions and len(set(versions)) == 1 else None
 
 
 # Remote workers launched by this run, so Ctrl-C can stop them. A stopped
@@ -7770,7 +7821,10 @@ def generate_report(all_results, version, overall_status, timing_info=None, skip
                     print(error_info, end="")
                     summary_file.write(error_info)
                 
-                recommendation = f"Recommendation: Contact TAC to help clear these directories before\n"
+                if directories:
+                    recommendation = f"Recommendation: Contact TAC to help clear these directories before\n"
+                else:
+                    recommendation = f"Recommendation: Verify the node is reachable and responsive before\n"
                 recommendation += f"                rerunning the script against {node['name']}\n\n"
                 print(recommendation, end="")
                 summary_file.write(recommendation)
@@ -8124,6 +8178,50 @@ def _controller_parser():
     return parser
 
 
+def _summarize_storage_results(storage_check_result, nodes_with_issues, nodes_unverified, nodes_healthy):
+    """Set the Storage Device Check result: FAIL for disk issues, WARNING for nodes not verified."""
+    if nodes_with_issues:
+        # Build detailed error message
+        error_details = []
+        storage_outputs = {}  # Store full outputs by node name
+        for item in nodes_with_issues:
+            node_name = item["node"]["name"]
+            error_msg = item["error"]
+            storage_output = item.get("storage_output", "")
+            error_details.append(f"{node_name}: {error_msg}")
+            if storage_output:
+                storage_outputs[node_name] = storage_output
+        
+        storage_check_result.update({
+            "status": "FAIL",
+            "details": error_details + nodes_unverified,
+            "storage_outputs": storage_outputs,  # Store raw outputs for display
+            "explanation": "One or more nodes have storage device issues that will prevent upgrade",
+            "recommendation": "Resolve storage device issues before attempting upgrade. Contact TAC if assistance is needed.",
+            "reference": None
+        })
+        logger.error(f"[Storage] Storage check FAILED: {len(nodes_with_issues)} node(s) with issues")
+        logger.debug(f"[Storage] storage_check_result after FAIL update: {storage_check_result}")
+    elif nodes_unverified:
+        storage_check_result.update({
+            "status": "WARNING",
+            "details": nodes_unverified,
+            "explanation": "The storage devices of one or more nodes could not be verified because the node did not respond",
+            "recommendation": "Verify that the listed nodes are reachable and responsive, then rerun the script. Contact TAC if assistance is needed.",
+            "reference": None
+        })
+        logger.warning(f"[Storage] Storage check WARNING: {len(nodes_unverified)} node(s) not verified")
+    else:
+        storage_check_result.update({
+            "status": "PASS",
+            "details": [f"All {len(nodes_healthy)} active node(s) have healthy storage devices"],
+            "explanation": None,
+            "recommendation": None,
+            "reference": None
+        })
+        logger.info(f"[Storage] Storage check PASSED: All nodes healthy")
+
+
 def main():
     """Main function for the ND validation script"""
 
@@ -8306,6 +8404,18 @@ def main():
             logger.error(f"Error getting version: {str(e)}")
 
         if not version:
+            try:
+                process = _run_bounded(node_manager.build_ssh_command(nd_ip, "acs cluster all"))
+                if process.returncode == 0:
+                    table = acs_cluster_all_to_show_nodes(process.stdout.decode("utf-8", "replace"))
+                    version = _nd21_version_from_node_table(table)
+                    if version:
+                        print(f"Successfully connected to Nexus Dashboard at {nd_ip}")
+                        print(f"Nexus Dashboard version: {version}")
+            except Exception as e:
+                logger.debug(f"Could not read ND 2.1 firmware version: {e}")
+
+        if not version:
             print(f"{FAIL} Unable to determine Nexus Dashboard version.")
             print("The script was able to connect but could not parse version output from 'acs version'.")
             print("Please verify the ND is healthy and rerun the script.")
@@ -8383,6 +8493,7 @@ def main():
         # Check storage devices
         print("\nChecking storage disks on all nodes...")
         nodes_with_issues = []
+        nodes_unverified = []
         nodes_healthy = []
 
         for node in nodes:
@@ -8402,6 +8513,11 @@ def main():
             if is_healthy:
                 print(f"{PASS}")
                 nodes_healthy.append(node["name"])
+            elif not storage_output:
+                # No storage output: the node could not be queried (timeout, SSH or command error).
+                print(f"{WARNING}")
+                logger.warning(f"[Storage] Node {node['name']} could not be verified: {error_msg}")
+                nodes_unverified.append(f"{node['name']}: Could not verify storage devices ({error_msg})")
             else:
                 print(f"{FAIL}")
                 logger.warning(f"[Storage] Node {node['name']} failed. Storing output of length {len(storage_output)}")
@@ -8413,39 +8529,8 @@ def main():
                     }
                 )
         
-        # Populate storage check result based on findings
-        if nodes_with_issues:
-            # Build detailed error message
-            error_details = []
-            storage_outputs = {}  # Store full outputs by node name
-            for item in nodes_with_issues:
-                node_name = item["node"]["name"]
-                error_msg = item["error"]
-                storage_output = item.get("storage_output", "")
-                error_details.append(f"{node_name}: {error_msg}")
-                if storage_output:
-                    storage_outputs[node_name] = storage_output
-            
-            storage_check_result.update({
-                "status": "FAIL",
-                "details": error_details,
-                "storage_outputs": storage_outputs,  # Store raw outputs for display
-                "explanation": "One or more nodes have storage device issues that will prevent upgrade",
-                "recommendation": "Resolve storage device issues before attempting upgrade. Contact TAC if assistance is needed.",
-                "reference": None
-            })
-            logger.error(f"[Storage] Storage check FAILED: {len(nodes_with_issues)} node(s) with issues")
-            logger.debug(f"[Storage] storage_check_result after FAIL update: {storage_check_result}")
-        else:
-            storage_check_result.update({
-                "status": "PASS",
-                "details": [f"All {len(nodes_healthy)} active node(s) have healthy storage devices"],
-                "explanation": None,
-                "recommendation": None,
-                "reference": None
-            })
-            logger.info(f"[Storage] Storage check PASSED: All nodes healthy")
-        
+        _summarize_storage_results(storage_check_result, nodes_with_issues, nodes_unverified, nodes_healthy)
+
         if nodes_with_issues:
             # Display the full 'acs verify storage' output for failed nodes
             print("\n" + "="*80)
@@ -8577,7 +8662,10 @@ def main():
                     print(f"  • {issue['error']}")
 
                 print(f"  {WARNING} Script will not run on {node['name']}")
-                print(f"  Recommendation: Contact TAC to help clear these directories before")
+                if directories:
+                    print(f"  Recommendation: Contact TAC to help clear these directories before")
+                else:
+                    print(f"  Recommendation: Verify the node is reachable and responsive before")
                 print(f"                  rerunning the script against {node['name']}\n")
 
             # Filter out nodes with space issues from the nodes list
