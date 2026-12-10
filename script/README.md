@@ -55,20 +55,21 @@ Note: The cloning instructions differ slightly from the video now that the repo 
 | 13 | Nxapi Cert Verify State check | Verify Nxapi Cert is disabled | |
 | 14 | L4-L7 service function duplicates | Verify NDFC L4-L7 service functions are not duplicated within a fabric or across MSD member fabrics, and none merges route peerings from other VRFs; on ND 3.0/3.1, verify no route peering names collide when migrated to service functions (API check) | [CSCwu17530](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwu17530) |
 | 15 | Endpoint Locator retention check | On ND 4.x, recommend 7-day Endpoint Locator history retention when Endpoint Locator and telemetry are both enabled (API check) | [CSCwy29853](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwy29853) |
-| 16 | NXOS Discovery Service | Verify cisco-ndfc k8 App is not stuck in Disabling | [CSCwm97680](https://bst.cisco.com/bugsearch/bug/CSCwm97680) |
-| 17 | Backup failure check | Verify latest backup is not in Failed or InProgress state | [CSCwq57968](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwq57968), [CSCwm96512](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwm96512) |
-| 18 | Nameserver duplicate check | Verify no duplicate nameservers exist in acs_system_config | |
-| 19 | Legacy NDI ElasticSearch | Verify legacy NDI ElasticSearch LV does not exist for non-NDI deployments | [CSCwr43810](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwr43810) |
-| 20 | NTP authentication check | Verify no NTP servers have authentication enabled | [CSCwr97181](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwr97181) |
-| 21 | Certificate check | Verify no certificates have non-alphanumeric characters | [CSCwm35992](https://bst.cisco.com/bugsearch/bug/CSCwm35992) |
-| 22 | ISO check | Verify multiple ISOs aren't found in boothook | [CSCwn94394](https://bst.cisco.com/bugsearch/bug/CSCwn94394) |
-| 23 | Lvm Pvs check | Verify no empty ElasticSearch PVs are found | [CSCwe91228](https://bst.cisco.com/bugsearch/bug/CSCwe91228) |
-| 24 | ThinDataLV free space check | Verify the ThinDataLV volume has at least 33% free space (less than 67% used). Applies to ND 2.x and 3.x only; ND 4.x does not use ThinDataLV | [CSCww74444](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCww74444) |
-| 25 | atom0 NVME check | Verify no NVME drive hardware failures are present in Physical node setups | |
-| 26 | atom0 vg check | Verify there is more than 50% free space in atom0 virtual group | [CSCwr43515](https://bst.cisco.com/bugsearch/bug/CSCwr43515) |
-| 27 | CDB secure volume expansion check | Verify the CockroachDB secure volume (cdb.secure.datadir) can grow from 4 GiB to 16 GiB in its own volume group, as upgrades to ND 4.3.1 or later require on physical-standard, physical-large and virtual-data profiles | [CSCwv17039](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv17039) |
-| 28 | vND App Large check | Verify vND SE-VIRTUAL-APP is not using Large Profile | [CSCws77374](https://bst.cisco.com/bugsearch/bug/CSCws77374), [Documentation 1](https://www.cisco.com/c/en/us/td/docs/dcn/nd/4x/deployment/cisco-nexus-dashboard-deployment-guide-41x/nd-deploy-upgrade-41x.html#post-upgrade-tasks__section_vbs_1kz_jgc), [Documentation 2](https://www.cisco.com/c/en/us/td/docs/dcn/nd/3x/deployment/cisco-nexus-dashboard-and-services-deployment-guide-321/nd-deploy-esx-32x.html#concept_zkv_y2g_mmb) |
-| 29 | Tenant reserved keyword check | Verify NDO/MSO tenants do not have reserved keyword prefix | [CSCwt87466](https://bst.cisco.com/bugsearch/bug/CSCwt87466) |
+| 16 | SMTP email server host check | On ND 4.x, verify every SMTP email server has a valid hostname or IP address; upgrades to 4.3.1+ fail validation otherwise (API check) | [CSCwv05468](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv05468) |
+| 17 | NXOS Discovery Service | Verify cisco-ndfc k8 App is not stuck in Disabling | [CSCwm97680](https://bst.cisco.com/bugsearch/bug/CSCwm97680) |
+| 18 | Backup failure check | Verify latest backup is not in Failed or InProgress state | [CSCwq57968](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwq57968), [CSCwm96512](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwm96512) |
+| 19 | Nameserver duplicate check | Verify no duplicate nameservers exist in acs_system_config | |
+| 20 | Legacy NDI ElasticSearch | Verify legacy NDI ElasticSearch LV does not exist for non-NDI deployments | [CSCwr43810](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwr43810) |
+| 21 | NTP authentication check | Verify no NTP servers have authentication enabled | [CSCwr97181](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwr97181) |
+| 22 | Certificate check | Verify no certificates have non-alphanumeric characters | [CSCwm35992](https://bst.cisco.com/bugsearch/bug/CSCwm35992) |
+| 23 | ISO check | Verify multiple ISOs aren't found in boothook | [CSCwn94394](https://bst.cisco.com/bugsearch/bug/CSCwn94394) |
+| 24 | Lvm Pvs check | Verify no empty ElasticSearch PVs are found | [CSCwe91228](https://bst.cisco.com/bugsearch/bug/CSCwe91228) |
+| 25 | ThinDataLV free space check | Verify the ThinDataLV volume has at least 33% free space (less than 67% used). Applies to ND 2.x and 3.x only; ND 4.x does not use ThinDataLV | [CSCww74444](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCww74444) |
+| 26 | atom0 NVME check | Verify no NVME drive hardware failures are present in Physical node setups | |
+| 27 | atom0 vg check | Verify there is more than 50% free space in atom0 virtual group | [CSCwr43515](https://bst.cisco.com/bugsearch/bug/CSCwr43515) |
+| 28 | CDB secure volume expansion check | Verify the CockroachDB secure volume (cdb.secure.datadir) can grow from 4 GiB to 16 GiB in its own volume group, as upgrades to ND 4.3.1 or later require on physical-standard, physical-large and virtual-data profiles | [CSCwv17039](https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwv17039) |
+| 29 | vND App Large check | Verify vND SE-VIRTUAL-APP is not using Large Profile | [CSCws77374](https://bst.cisco.com/bugsearch/bug/CSCws77374), [Documentation 1](https://www.cisco.com/c/en/us/td/docs/dcn/nd/4x/deployment/cisco-nexus-dashboard-deployment-guide-41x/nd-deploy-upgrade-41x.html#post-upgrade-tasks__section_vbs_1kz_jgc), [Documentation 2](https://www.cisco.com/c/en/us/td/docs/dcn/nd/3x/deployment/cisco-nexus-dashboard-and-services-deployment-guide-321/nd-deploy-esx-32x.html#concept_zkv_y2g_mmb) |
+| 30 | Tenant reserved keyword check | Verify NDO/MSO tenants do not have reserved keyword prefix | [CSCwt87466](https://bst.cisco.com/bugsearch/bug/CSCwt87466) |
 
 ## Dependencies and Installation
 
