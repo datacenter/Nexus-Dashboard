@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.37 (December 9, 2026)
+Version: 1.0.38 (December 10, 2026)
 """
 
 import re
@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.37-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.38-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -4734,6 +4734,10 @@ def _run_api_checks(node_manager, version, password, domain="DefaultAuth", api_u
                     "nxapi_cert_verify_state", conn_details,
                     explanation=conn_explanation, recommendation=NXAPI_CERT_VERIFY_MANUAL_STEPS
                 )
+            # epl_retention: recommendation only; not verified without API access
+            api_check_results["epl_retention"] = APICheckResult.set_pass(
+                "epl_retention", "Endpoint Locator retention not verified (API login failed)"
+            )
             # l4l7_service_function_duplicates: any NDFC release
             api_check_results["l4l7_service_function_duplicates"] = APICheckResult.set_warning(
                 "l4l7_service_function_duplicates", conn_details,
@@ -4778,6 +4782,11 @@ def _run_api_checks(node_manager, version, password, domain="DefaultAuth", api_u
         result = check_l4l7_service_function_duplicates(api_client, version)
         api_check_results["l4l7_service_function_duplicates"] = result
         logger.info(f"[API] l4l7_service_function_duplicates: {result['status']}")
+
+        logger.info(f"[API] Running epl_retention check (ND version {version})")
+        result = check_epl_retention(api_client, version)
+        api_check_results["epl_retention"] = result
+        logger.info(f"[API] epl_retention: {result['status']}")
 
         logger.info(f"[API] Running reserved_tenant_names check (ND version {version})")
         result = check_reserved_tenant_names(
@@ -5732,6 +5741,10 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                         "nxapi_cert_verify_state", conn_details,
                         explanation=conn_explanation, recommendation=NXAPI_CERT_VERIFY_MANUAL_STEPS
                     )
+                # epl_retention: recommendation only; not verified without API access
+                api_check_results["epl_retention"] = APICheckResult.set_pass(
+                    "epl_retention", "Endpoint Locator retention not verified (API login failed)"
+                )
                 # l4l7_service_function_duplicates: any NDFC release
                 api_check_results["l4l7_service_function_duplicates"] = APICheckResult.set_warning(
                     "l4l7_service_function_duplicates", conn_details,
@@ -5792,6 +5805,14 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
                 logger.warning(f"[API] API check WARNING (l4l7_service_function_duplicates): {result['details']}")
             else:
                 logger.info(f"[API] API check PASSED (l4l7_service_function_duplicates): {result['details']}")
+
+            logger.info(f"[API] Starting API check for Endpoint Locator retention with ND version {version}")
+            result = check_epl_retention(api_client, version)
+            api_check_results["epl_retention"] = result
+            if result["status"] == "WARNING":
+                logger.warning(f"[API] API check WARNING (epl_retention): {result['details']}")
+            else:
+                logger.info(f"[API] API check {result['status']} (epl_retention): {result['details']}")
 
             logger.info(f"[API] Starting API check for reserved tenant names with ND version {version}")
             result = check_reserved_tenant_names(
@@ -7046,6 +7067,123 @@ def check_l4l7_service_function_duplicates(api_client, version=None):
         )
 
 
+NDFC_EPL_CONFIGURED_PATH = "/appcenter/cisco/ndfc/api/v1/epl/epl/configured"
+ND_MANAGE_FABRICS_PATH = "/api/v1/manage/fabrics"
+NDFC_SERVER_PROPERTIES_PATH = "/appcenter/cisco/ndfc/api/v1/admin/server-properties"
+EPL_RETENTION_TARGET_DAYS = 7
+EPL_RETENTION_DEFAULT_DAYS = 60
+EPL_RETENTION_REFERENCE = "https://bst.cloudapps.cisco.com/bugsearch/bug/CSCwy29853"
+EPL_RETENTION_RECOMMENDATION = (
+    "Set \"Endpoint Locator History Data Retention in Days\" to 7 under Admin > System Settings > "
+    "Fabric Management. The setting is visible only with advanced TAC settings enabled; contact Cisco TAC "
+    "if assistance is needed."
+)
+
+
+def check_epl_retention(api_client, version=None):
+    """
+    API-based recommendation for Endpoint Locator data retention (CSCwy29853).
+
+    Applies on ND 4.x when Endpoint Locator is enabled on any fabric and telemetry is
+    enabled on any fabric (not necessarily the same one): OpenSearch can then stay
+    yellow for a long time during node events. WARNING only when both are enabled and
+    epl_data_days (default 60) is above 7; otherwise PASS.
+    """
+    logger = logging.getLogger(__name__)
+    check_name = "epl_retention"
+    epl_fabrics = []
+
+    def _get(path):
+        # The ND gateway intermittently answers 500 "problem proxying the request"; retry 5xx.
+        for delay in (1, 2, 4, None):
+            try:
+                return api_client.get(path, suppress_error_log=True, timeout=60)
+            except Exception as err:
+                code = getattr(err, 'code', None)
+                if delay is None or not (isinstance(code, int) and code >= 500):
+                    raise
+                time.sleep(delay)
+
+    try:
+        if version:
+            major = get_version_tuple(version)[0]
+            if major and major < 4:
+                return APICheckResult.set_pass(
+                    check_name, f"ND version {version} is not 4.x, check not applicable")
+
+        if not api_client.is_authenticated():
+            return APICheckResult.set_pass(
+                check_name, "API client not authenticated - Endpoint Locator retention not verified")
+
+        try:
+            configured = _get(NDFC_EPL_CONFIGURED_PATH)
+        except Exception as fetch_err:
+            if getattr(fetch_err, 'code', None) == 404:
+                return APICheckResult.set_pass(
+                    check_name, "NDFC feature is not enabled on this cluster (HTTP 404) - check not applicable")
+            raise
+        entries = configured.get("data") if isinstance(configured, dict) else None
+        if not isinstance(entries, list):
+            return APICheckResult.set_pass(
+                check_name, "Endpoint Locator status could not be read - Endpoint Locator retention not verified")
+        epl_fabrics = sorted({e.get("fabricName") for e in entries if isinstance(e, dict) and e.get("fabricName")})
+        if not epl_fabrics:
+            return APICheckResult.set_pass(check_name, "Endpoint Locator is not enabled - check not applicable")
+
+        fabrics = _get(ND_MANAGE_FABRICS_PATH)
+        fabric_list = fabrics.get("fabrics") if isinstance(fabrics, dict) else None
+        if not isinstance(fabric_list, list):
+            raise ValueError("unexpected fabric list response")
+        telemetry_fabrics = sorted({f.get("name") for f in fabric_list
+                                    if isinstance(f, dict) and f.get("name") and f.get("telemetryCollection") is True})
+        if not telemetry_fabrics:
+            return APICheckResult.set_pass(
+                check_name,
+                f"Endpoint Locator is enabled on {', '.join(epl_fabrics)} but telemetry is not enabled on any "
+                f"fabric - check not applicable")
+
+        days = None
+        properties = _get(NDFC_SERVER_PROPERTIES_PATH)
+        for prop in properties if isinstance(properties, list) else []:
+            if isinstance(prop, dict) and prop.get("name") == "epl_data_days":
+                value = str(prop.get("value") or "").strip()
+                days = int(value) if value.isdigit() else EPL_RETENTION_DEFAULT_DAYS
+        if days is not None and days <= EPL_RETENTION_TARGET_DAYS:
+            return APICheckResult.set_pass(
+                check_name, f"Endpoint Locator history data retention is {days} day(s)")
+
+        retention = f"{days} days" if days is not None else "unknown"
+        result = APICheckResult.set_warning(
+            check_name,
+            f"Endpoint Locator is enabled on {', '.join(epl_fabrics)}",
+            explanation=(
+                "With Endpoint Locator and telemetry both enabled (on any fabrics), OpenSearch can stay in "
+                "yellow state for a long time during node events such as upgrade reboots (CSCwy29853)."
+            ),
+            recommendation=EPL_RETENTION_RECOMMENDATION,
+            reference=EPL_RETENTION_REFERENCE
+        )
+        result["details"] = [
+            f"Endpoint Locator is enabled on {', '.join(epl_fabrics)}",
+            f"Telemetry is enabled on {', '.join(telemetry_fabrics)}",
+            f"Endpoint Locator history data retention is {retention} (recommended: {EPL_RETENTION_TARGET_DAYS})",
+        ]
+        return result
+
+    except Exception as e:
+        logger.debug(f"[API] Error during Endpoint Locator retention check: {str(e)}", exc_info=True)
+        if not epl_fabrics:
+            return APICheckResult.set_pass(check_name, f"Endpoint Locator retention not verified: {str(e)}")
+        return APICheckResult.set_warning(
+            check_name,
+            f"Endpoint Locator is enabled on {', '.join(epl_fabrics)}, but telemetry or retention could not be "
+            f"read: {str(e)}",
+            explanation="Could not complete the Endpoint Locator retention check (CSCwy29853)",
+            recommendation="Verify whether telemetry is enabled on any fabric. If it is, " + EPL_RETENTION_RECOMMENDATION,
+            reference=EPL_RETENTION_REFERENCE
+        )
+
+
 # Reserved keyword prefixes that can block tenant uplift during upgrade (CSCwt87466)
 RESERVED_TENANT_PREFIXES = ("default", "all", "none", "null", "mgmt")
 
@@ -7403,6 +7541,7 @@ def _aggregate_report_checks(all_results):
         "telemetry_inband_epg_check",  # API check - cluster-level (after system_health)
         "nxapi_cert_verify_state_check",  # API check - cluster-level (after telemetry)
         "l4l7_service_function_duplicates_check",  # API check - cluster-level (NDFC, CSCwu17530)
+        "epl_retention_check",  # API check - cluster-level (NDFC Endpoint Locator, CSCwy29853)
         "nxos_discovery_service",
         "backup_failure_check",
         "nameserver_duplicate_check",
@@ -7727,6 +7866,7 @@ def generate_report(all_results, version, overall_status, timing_info=None, skip
                 "cdb_secure_volume_check": "CDB Secure Volume Expansion Check",
                 "dcnm_lic_check": "Dcnm Lic Readiness Check",
                 "l4l7_service_function_duplicates_check": "L4-L7 Service Function Duplicates Check",
+                "epl_retention_check": "Endpoint Locator Retention Check",
             }.get(check_name, check_name.replace("_", " ").title()))
             
             # Determine the status indicator for console
