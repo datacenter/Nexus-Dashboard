@@ -8368,8 +8368,9 @@ def evaluate_interface_statsdb(output, version=None):
     name_col, size_col = header.index("index"), header.index("pri.store.size")
     for line in lines:
         fields = line.split()
-        if len(fields) == len(header) and fields[name_col] == INTERFACE_STATSDB_INDEX:
-            size = _opensearch_size_bytes(fields[size_col])
+        if len(fields) > name_col and fields[name_col] == INTERFACE_STATSDB_INDEX:
+            # A red index prints blank count and size columns.
+            size = _opensearch_size_bytes(fields[size_col]) if len(fields) == len(header) else None
             if size is None:
                 break
             detail = f"Index {INTERFACE_STATSDB_INDEX} primary size is {fields[size_col]}"
@@ -8390,7 +8391,8 @@ def evaluate_interface_statsdb(output, version=None):
         return {"status": "PASS", "details": [f"Index {INTERFACE_STATSDB_INDEX} not present"]}
     return {
         "status": "WARNING",
-        "details": [f"Could not parse the size of {INTERFACE_STATSDB_INDEX}"],
+        "details": [f"Index {INTERFACE_STATSDB_INDEX} is present but its size is not available (index health: {fields[0]})"],
+        "explanation": "OpenSearch did not report the size of the NDI interface statistics index (CSCww39053).",
         "recommendation": f"Run 'acs opensearch indices | grep -w {INTERFACE_STATSDB_INDEX}' as rescue-user and confirm pri.store.size is below 50 GB.",
         "reference": INTERFACE_STATSDB_REFERENCE,
     }
@@ -8402,12 +8404,16 @@ def check_interface_statsdb(node_manager, version):
         major, minor = get_version_tuple(version)[:2]
         if (major, minor) < (4, 1):
             return evaluate_interface_statsdb("", version)
-    try:
-        process = _run_bounded(node_manager.build_ssh_command(node_manager.nd_ip, "acs opensearch indices"), timeout=90)
-        output = process.stdout.decode("utf-8", "replace")
-    except Exception as e:
-        logger.debug(f"[OpenSearch] acs opensearch indices failed: {e}")
-        output = ""
+    output = ""
+    for command in ("acs opensearch indices", "acs opensearch --name opensearch indices"):
+        try:
+            process = _run_bounded(node_manager.build_ssh_command(node_manager.nd_ip, command), timeout=90)
+            output = process.stdout.decode("utf-8", "replace")
+        except Exception as e:
+            logger.debug(f"[OpenSearch] {command} failed: {e}")
+            output = ""
+        if "pri.store.size" in output:
+            break
     return evaluate_interface_statsdb(output, version)
 
 
