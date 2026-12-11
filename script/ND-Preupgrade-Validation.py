@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.41 (December 10, 2026)
+Version: 1.0.42 (December 10, 2026)
 """
 
 import re
@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.41-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.42-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -5412,23 +5412,25 @@ def process_all_nodes_local(node_manager, tech_choice, version=None, password=No
     # ---------------------------------------------------------------
     # STEP 6 — Storage check result passthrough + report
     # ---------------------------------------------------------------
-    if storage_check_result["status"] != "NOTRUN":
+    if storage_check_result["status"] != "NOTRUN" or storage_check_result.get("extra_checks"):
         all_results["_storage_checks"] = {
             "node_name": "Storage Device Checks",
             "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             "checks": {
                 "storage_device_check": {
                     "status": storage_check_result["status"],
-                    "details": storage_check_result["details"],
+                    "details": storage_check_result.get("details", []),
                     "explanation": storage_check_result.get("explanation"),
                     "recommendation": storage_check_result.get("recommendation"),
                     "reference": storage_check_result.get("reference")
                 }
-            }
+            } if storage_check_result["status"] != "NOTRUN" else {}
         }
-        if storage_check_result["status"] == "FAIL":
+        _merge_extra_cluster_checks(all_results["_storage_checks"], storage_check_result)
+        _cluster_statuses = _cluster_check_statuses(storage_check_result)
+        if "FAIL" in _cluster_statuses:
             overall_status = "FAIL"
-        elif storage_check_result["status"] == "WARNING" and overall_status != "FAIL":
+        elif "WARNING" in _cluster_statuses and overall_status != "FAIL":
             overall_status = "WARNING"
 
     total_time = time.time() - process_start_time
@@ -6147,7 +6149,7 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
     
     # Add Storage check result to all_results if it was run
     logger.debug(f"[Storage] Checking storage_check_result for merge: status={storage_check_result.get('status', 'UNKNOWN')}, details={storage_check_result.get('details', [])}")
-    if storage_check_result["status"] != "NOTRUN":
+    if storage_check_result["status"] != "NOTRUN" or storage_check_result.get("extra_checks"):
         logger.info(f"[Storage] Adding storage check results to all_results with status: {storage_check_result['status']}")
         # Add as a special "storage_checks" node in results
         all_results["_storage_checks"] = {
@@ -6156,18 +6158,20 @@ def process_all_nodes(node_manager, tech_choice, version=None, password=None, de
             "checks": {
                 "storage_device_check": {
                     "status": storage_check_result["status"],
-                    "details": storage_check_result["details"],
+                    "details": storage_check_result.get("details", []),
                     "explanation": storage_check_result.get("explanation"),
                     "recommendation": storage_check_result.get("recommendation"),
                     "reference": storage_check_result.get("reference")
                 }
-            }
+            } if storage_check_result["status"] != "NOTRUN" else {}
         }
+        _merge_extra_cluster_checks(all_results["_storage_checks"], storage_check_result)
         
         # Update overall status if Storage check failed
-        if storage_check_result["status"] == "FAIL":
+        _cluster_statuses = _cluster_check_statuses(storage_check_result)
+        if "FAIL" in _cluster_statuses:
             overall_status = "FAIL"
-        elif storage_check_result["status"] == "WARNING" and overall_status != "FAIL":
+        elif "WARNING" in _cluster_statuses and overall_status != "FAIL":
             overall_status = "WARNING"
     
     # Calculate timing info
@@ -7752,6 +7756,7 @@ def _aggregate_report_checks(all_results):
         "atom0_nvme_check",
         "atom0_vg_check",
         "cdb_secure_volume_check",
+        "interface_statsdb_check",  # SSH check - cluster-level (NDI OpenSearch, CSCww39053)
         "vnd_app_large_check"
     ]
     
@@ -7849,7 +7854,7 @@ def _aggregate_report_checks(all_results):
                 }
             
             # Store as cluster-level check (no specific node)
-            all_checks[check_name]["nodes"]["Storage Check"] = check_result
+            all_checks[check_name]["nodes"][check_result.get("label", "Storage Check")] = check_result
             
             # Extract top-level explanation, recommendation, and reference
             if check_result.get("explanation"):
@@ -8065,6 +8070,7 @@ def generate_report(all_results, version, overall_status, timing_info=None, skip
             display_name = check_info.get("name", {
                 "thindatalv_check": "ThinDataLV Free Space Check",
                 "cdb_secure_volume_check": "CDB Secure Volume Expansion Check",
+                "interface_statsdb_check": "NDI Interface Stats Index Check",
                 "dcnm_lic_check": "Dcnm Lic Readiness Check",
                 "l4l7_service_function_duplicates_check": "L4-L7 Service Function Duplicates Check",
                 "epl_retention_check": "Endpoint Locator Retention Check",
@@ -8324,6 +8330,106 @@ def _controller_parser():
 
 
     return parser
+
+
+INTERFACE_STATSDB_INDEX = "cisco_nir-interface_statsdb"
+INTERFACE_STATSDB_LIMIT_BYTES = 50 * 1024 ** 3
+INTERFACE_STATSDB_REFERENCE = "https://bst.cloudapps.cisco.com/bugsearch/bug/CSCww39053"
+_SIZE_UNITS = {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4, "pb": 1024 ** 5}
+
+
+def _opensearch_size_bytes(value):
+    match = re.match(r"^([0-9.]+)([kmgtp]?b)$", (value or "").strip().lower())
+    return float(match.group(1)) * _SIZE_UNITS[match.group(2)] if match else None
+
+
+def evaluate_interface_statsdb(output, version=None):
+    """Evaluate `acs opensearch indices` output for an oversized NDI interface stats index (CSCww39053).
+
+    NDI writes APIC DOM statistics to cisco_nir-interface_statsdb with no purge, so the
+    index grows until OpenSearch cannot initialize its shards within the upgrade timeout.
+    The fixed releases delete it only after the upgrade, so it must be cleared before.
+    """
+    check = "interface_statsdb_check"
+    if version:
+        major, minor = get_version_tuple(version)[:2]
+        if (major, minor) < (4, 1):
+            return {"status": "PASS", "details": [f"ND version {version} is earlier than 4.1, check not applicable"]}
+    lines = (output or "").splitlines()
+    header = next((line.split() for line in lines if "index" in line.split() and "pri.store.size" in line.split()), None)
+    if header is None:
+        return {
+            "status": "WARNING",
+            "details": ["Could not read the OpenSearch index list ('acs opensearch indices')"],
+            "explanation": "The size of the NDI interface statistics index could not be verified (CSCww39053).",
+            "recommendation": f"Run 'acs opensearch indices | grep -w {INTERFACE_STATSDB_INDEX}' as rescue-user and confirm pri.store.size is below 50 GB.",
+            "reference": INTERFACE_STATSDB_REFERENCE,
+        }
+    name_col, size_col = header.index("index"), header.index("pri.store.size")
+    for line in lines:
+        fields = line.split()
+        if len(fields) > name_col and fields[name_col] == INTERFACE_STATSDB_INDEX:
+            # A red index prints blank count and size columns.
+            size = _opensearch_size_bytes(fields[size_col]) if len(fields) == len(header) else None
+            if size is None:
+                break
+            detail = f"Index {INTERFACE_STATSDB_INDEX} primary size is {fields[size_col]}"
+            if size > INTERFACE_STATSDB_LIMIT_BYTES:
+                return {
+                    "status": "FAIL",
+                    "details": [detail + " (limit 50 GB)"],
+                    "explanation": (
+                        "NDI stores APIC DOM interface statistics in this unused index without a purge (CSCww39053). "
+                        "Above 50 GB, OpenSearch can take too long to initialize its shards and the upgrade times out "
+                        "and fails. Fixed releases delete the index only after the upgrade."
+                    ),
+                    "recommendation": "Do not start the upgrade. Contact Cisco TAC to clear the cisco_nir-interface_statsdb index before upgrading.",
+                    "reference": INTERFACE_STATSDB_REFERENCE,
+                }
+            return {"status": "PASS", "details": [detail]}
+    else:
+        return {"status": "PASS", "details": [f"Index {INTERFACE_STATSDB_INDEX} not present"]}
+    return {
+        "status": "WARNING",
+        "details": [f"Index {INTERFACE_STATSDB_INDEX} is present but its size is not available (index health: {fields[0]})"],
+        "explanation": "OpenSearch did not report the size of the NDI interface statistics index (CSCww39053).",
+        "recommendation": f"Run 'acs opensearch indices | grep -w {INTERFACE_STATSDB_INDEX}' as rescue-user and confirm pri.store.size is below 50 GB.",
+        "reference": INTERFACE_STATSDB_REFERENCE,
+    }
+
+
+def check_interface_statsdb(node_manager, version):
+    """Run `acs opensearch indices` once on the connected node and evaluate it."""
+    if version:
+        major, minor = get_version_tuple(version)[:2]
+        if (major, minor) < (4, 1):
+            return evaluate_interface_statsdb("", version)
+    output = ""
+    for command in ("acs opensearch indices", "acs opensearch --name opensearch indices"):
+        try:
+            process = _run_bounded(node_manager.build_ssh_command(node_manager.nd_ip, command), timeout=90)
+            output = process.stdout.decode("utf-8", "replace")
+        except Exception as e:
+            logger.debug(f"[OpenSearch] {command} failed: {e}")
+            output = ""
+        if "pri.store.size" in output:
+            break
+    return evaluate_interface_statsdb(output, version)
+
+
+def _extra_cluster_checks(storage_check_result):
+    extra = storage_check_result.get("extra_checks")
+    return extra if isinstance(extra, dict) else {}
+
+
+def _cluster_check_statuses(storage_check_result):
+    return [storage_check_result["status"]] + [r["status"] for r in _extra_cluster_checks(storage_check_result).values()]
+
+
+def _merge_extra_cluster_checks(cluster_entry, storage_check_result):
+    """Add one-time cluster checks run alongside the storage check (labeled 'Cluster')."""
+    for name, result in _extra_cluster_checks(storage_check_result).items():
+        cluster_entry["checks"][name] = dict(result, label="Cluster")
 
 
 def _summarize_storage_results(storage_check_result, nodes_with_issues, nodes_unverified, nodes_healthy):
@@ -8678,6 +8784,11 @@ def main():
                 )
         
         _summarize_storage_results(storage_check_result, nodes_with_issues, nodes_unverified, nodes_healthy)
+
+        print("\nChecking OpenSearch interface statistics index size...", end=" ")
+        statsdb_result = check_interface_statsdb(node_manager, version)
+        print({"PASS": PASS, "WARNING": WARNING}.get(statsdb_result["status"], FAIL))
+        storage_check_result["extra_checks"] = {"interface_statsdb_check": statsdb_result}
 
         if nodes_with_issues:
             # Display the full 'acs verify storage' output for failed nodes
