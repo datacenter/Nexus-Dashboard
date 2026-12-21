@@ -8,7 +8,7 @@ This script performs health checks on a Nexus Dashboard cluster:
 - Results are aggregated at the end for a comprehensive report
 
 Author: joelebla@cisco.com
-Version: 1.0.42 (December 10, 2026)
+Version: 1.0.43 (December 21, 2026)
 """
 
 import re
@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # The optional NDO add-on is never inspected in default mode.
 NDO_ADDON_INTERFACE = 1
-NDO_SCRIPT_VERSION = "1.0.42-ndo-addon.1"
+NDO_SCRIPT_VERSION = "1.0.43-ndo-addon.1"
 _NDO_ADDON = None
 
 
@@ -8343,8 +8343,24 @@ def _opensearch_size_bytes(value):
     return float(match.group(1)) * _SIZE_UNITS[match.group(2)] if match else None
 
 
+def _opensearch_indices_commands(version):
+    """Return the rescue-user commands that list OpenSearch indices, preferred first.
+
+    ND 4.3+ uses `acs opensearch`; ND 4.1 and 4.2 use `acs elasticsearch --name opensearch`.
+    """
+    commands = ["acs opensearch indices", "acs elasticsearch --name opensearch indices"]
+    if version and get_version_tuple(version)[:2] < (4, 3):
+        commands.reverse()
+    return commands
+
+
+def _interface_statsdb_recommendation(version):
+    command = _opensearch_indices_commands(version)[0]
+    return f"Run '{command} | grep -w {INTERFACE_STATSDB_INDEX}' as rescue-user and confirm pri.store.size is below 50 GB."
+
+
 def evaluate_interface_statsdb(output, version=None):
-    """Evaluate `acs opensearch indices` output for an oversized NDI interface stats index (CSCww39053).
+    """Evaluate OpenSearch `indices` output for an oversized NDI interface stats index (CSCww39053).
 
     NDI writes APIC DOM statistics to cisco_nir-interface_statsdb with no purge, so the
     index grows until OpenSearch cannot initialize its shards within the upgrade timeout.
@@ -8360,9 +8376,9 @@ def evaluate_interface_statsdb(output, version=None):
     if header is None:
         return {
             "status": "WARNING",
-            "details": ["Could not read the OpenSearch index list ('acs opensearch indices')"],
+            "details": [f"Could not read the OpenSearch index list ('{_opensearch_indices_commands(version)[0]}')"],
             "explanation": "The size of the NDI interface statistics index could not be verified (CSCww39053).",
-            "recommendation": f"Run 'acs opensearch indices | grep -w {INTERFACE_STATSDB_INDEX}' as rescue-user and confirm pri.store.size is below 50 GB.",
+            "recommendation": _interface_statsdb_recommendation(version),
             "reference": INTERFACE_STATSDB_REFERENCE,
         }
     name_col, size_col = header.index("index"), header.index("pri.store.size")
@@ -8393,19 +8409,19 @@ def evaluate_interface_statsdb(output, version=None):
         "status": "WARNING",
         "details": [f"Index {INTERFACE_STATSDB_INDEX} is present but its size is not available (index health: {fields[0]})"],
         "explanation": "OpenSearch did not report the size of the NDI interface statistics index (CSCww39053).",
-        "recommendation": f"Run 'acs opensearch indices | grep -w {INTERFACE_STATSDB_INDEX}' as rescue-user and confirm pri.store.size is below 50 GB.",
+        "recommendation": _interface_statsdb_recommendation(version),
         "reference": INTERFACE_STATSDB_REFERENCE,
     }
 
 
 def check_interface_statsdb(node_manager, version):
-    """Run `acs opensearch indices` once on the connected node and evaluate it."""
+    """List OpenSearch indices once on the connected node and evaluate the result."""
     if version:
         major, minor = get_version_tuple(version)[:2]
         if (major, minor) < (4, 1):
             return evaluate_interface_statsdb("", version)
     output = ""
-    for command in ("acs opensearch indices", "acs opensearch --name opensearch indices"):
+    for command in _opensearch_indices_commands(version):
         try:
             process = _run_bounded(node_manager.build_ssh_command(node_manager.nd_ip, command), timeout=90)
             output = process.stdout.decode("utf-8", "replace")
